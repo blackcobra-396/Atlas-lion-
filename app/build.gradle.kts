@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.io.File
 import java.util.Base64
 
 plugins {
@@ -34,30 +35,7 @@ android {
       keyPassword = System.getenv("KEY_PASSWORD")
     }
     create("debugConfig") {
-      val debugKeystoreFile = file("${rootDir}/debug.keystore")
-      if (!debugKeystoreFile.exists()) {
-        val base64KeystoreFile = file("${rootDir}/debug.keystore.base64")
-        if (base64KeystoreFile.exists()) {
-          val decoded = Base64.getMimeDecoder().decode(base64KeystoreFile.readText())
-          debugKeystoreFile.writeBytes(decoded)
-        } else {
-          val javaHomeKeytool = file("${System.getProperty("java.home")}/bin/keytool")
-          val keytoolBin = if (javaHomeKeytool.exists()) javaHomeKeytool.absolutePath else "keytool"
-          ProcessBuilder(
-            keytoolBin,
-            "-genkeypair",
-            "-keystore", debugKeystoreFile.absolutePath,
-            "-storepass", "android",
-            "-alias", "androiddebugkey",
-            "-keypass", "android",
-            "-keyalg", "RSA",
-            "-keysize", "2048",
-            "-validity", "10000",
-            "-dname", "CN=Android Debug,O=Android,C=US"
-          ).redirectErrorStream(true).start().waitFor()
-        }
-      }
-      storeFile = debugKeystoreFile
+      storeFile = file("${rootDir}/debug.keystore")
       storePassword = "android"
       keyAlias = "androiddebugkey"
       keyPassword = "android"
@@ -103,6 +81,35 @@ secrets {
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
+
+val projectRootDir = rootDir
+tasks.matching { it.name == "preDebugBuild" }.configureEach {
+  doFirst {
+    val debugKeystoreFile = projectRootDir.resolve("debug.keystore")
+    if (!debugKeystoreFile.exists()) {
+      val base64KeystoreFile = projectRootDir.resolve("debug.keystore.base64")
+      if (base64KeystoreFile.exists()) {
+        val decoded = Base64.getMimeDecoder().decode(base64KeystoreFile.readText())
+        debugKeystoreFile.writeBytes(decoded)
+      } else {
+        val javaHomeKeytool = File(System.getProperty("java.home"), "bin/keytool")
+        val keytoolBin = if (javaHomeKeytool.exists()) javaHomeKeytool.absolutePath else "keytool"
+        ProcessBuilder(
+          keytoolBin,
+          "-genkeypair",
+          "-keystore", debugKeystoreFile.absolutePath,
+          "-storepass", "android",
+          "-alias", "androiddebugkey",
+          "-keypass", "android",
+          "-keyalg", "RSA",
+          "-keysize", "2048",
+          "-validity", "10000",
+          "-dname", "CN=Android Debug,O=Android,C=US"
+        ).redirectErrorStream(true).start().waitFor()
+      }
+    }
+  }
+}
 
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.
