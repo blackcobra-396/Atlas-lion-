@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 16:9 TV Banner Background: Deep Black to Dark Surface Gradient -->
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="#1D1B28"
+                android:centerColor="#13121A"
+                android:endColor="#08080B"
+                android:type="linear" />
+            <stroke
+                android:width="2dp"
+                android:color="#D4AF37" />
+            <corners android:radius="12dp" />
+        </shape>
+    </item>
+
+    <!-- Subtle Violet Accent Header Bar -->
+    <item
+        android:top="0dp"
+        android:bottom="172dp">
+        <shape android:shape="rectangle">
+            <solid android:color="#8050A9" />
+        </shape>
+    </item>
+
+    <!-- Centered ATLAS LION Emblem -->
+    <item
+        android:width="96dp"
+        android:height="96dp"
+        android:gravity="center"
+        android:drawable="@drawable/ic_atlas_lion_logo" />
+</layer-list>

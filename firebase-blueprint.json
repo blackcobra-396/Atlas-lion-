@@ -1,0 +1,329 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AtlasLionFirestoreSchema",
+  "description": "Firestore Blueprint for ATLAS LION IPTV Streaming Platform defining all 19 collections, entity schemas, validation constraints, and role-based permissions.",
+  "entities": {
+    "users": {
+      "title": "User",
+      "description": "Subscriber profile and account state",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "displayName": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "SUSPENDED", "EXPIRED"] },
+        "activeSubscriptionId": { "type": "string" },
+        "role": { "type": "string", "enum": ["SUBSCRIBER"] },
+        "maxConcurrentDevices": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "email", "status", "role", "createdAt", "updatedAt"]
+    },
+    "admins": {
+      "title": "Administrator",
+      "description": "Privileged platform administrative accounts",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "displayName": { "type": "string" },
+        "role": { "type": "string", "enum": ["SUPER_ADMIN", "ADMINISTRATOR", "CLIENT_MANAGER", "CONTENT_MANAGER", "SUPPORT"] },
+        "status": { "type": "string", "enum": ["ACTIVE", "SUSPENDED"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "email", "role", "status", "createdAt", "updatedAt"]
+    },
+    "roles": {
+      "title": "Role",
+      "description": "Role definitions with granular access controls",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "permissions": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "isSystem": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "permissions", "isSystem"]
+    },
+    "subscriptions": {
+      "title": "Subscription",
+      "description": "Active and past subscriber memberships",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "packageId": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "EXPIRED", "SUSPENDED", "CANCELLED"] },
+        "startDate": { "type": "string", "format": "date-time" },
+        "endDate": { "type": "string", "format": "date-time" },
+        "autoRenew": { "type": "boolean" },
+        "maxDevices": { "type": "integer", "minimum": 1 },
+        "paymentReference": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "packageId", "status", "startDate", "endDate", "maxDevices", "createdAt", "updatedAt"]
+    },
+    "packages": {
+      "title": "Package",
+      "description": "Commercial subscription plans (1, 3, 6, 12 months and custom)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "durationMonths": { "type": "integer", "minimum": 0 },
+        "durationDays": { "type": "integer", "minimum": 1 },
+        "maxDevices": { "type": "integer", "minimum": 1 },
+        "priceUsd": { "type": "number", "minimum": 0 },
+        "allowedCategories": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "status": { "type": "string", "enum": ["ACTIVE", "ARCHIVED"] },
+        "isFeatured": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "durationDays", "maxDevices", "priceUsd", "status"]
+    },
+    "providers": {
+      "title": "Provider",
+      "description": "Upstream IPTV provider profile (credentials segregated securely)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "status": { "type": "string", "enum": ["ONLINE", "DEGRADED", "STANDBY", "OFFLINE"] },
+        "serverType": { "type": "string", "enum": ["XTREAM", "M3U", "STALKER", "DIRECT"] },
+        "maxConnections": { "type": "integer", "minimum": 1 },
+        "latencyMs": { "type": "integer" },
+        "uptimePercent": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "status", "serverType", "maxConnections", "createdAt", "updatedAt"]
+    },
+    "channels": {
+      "title": "Channel",
+      "description": "Live TV channel catalog",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "channelNumber": { "type": "integer", "minimum": 1 },
+        "categoryId": { "type": "string" },
+        "logoUrl": { "type": "string" },
+        "resolution": { "type": "string", "enum": ["4K", "1080p", "720p"] },
+        "currentProgram": { "type": "string" },
+        "nextProgram": { "type": "string" },
+        "isPublished": { "type": "boolean" },
+        "providerId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "channelNumber", "categoryId", "resolution", "isPublished"]
+    },
+    "movies": {
+      "title": "Movie",
+      "description": "VOD Movie catalog",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "categoryId": { "type": "string" },
+        "releaseYear": { "type": "integer" },
+        "durationMinutes": { "type": "integer", "minimum": 1 },
+        "rating": { "type": "string" },
+        "description": { "type": "string" },
+        "posterUrl": { "type": "string" },
+        "quality": { "type": "string", "enum": ["4K", "1080p", "720p"] },
+        "isPublished": { "type": "boolean" },
+        "providerId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "categoryId", "releaseYear", "durationMinutes", "isPublished"]
+    },
+    "series": {
+      "title": "Series",
+      "description": "VOD Episodic Series catalog",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "categoryId": { "type": "string" },
+        "releaseYear": { "type": "integer" },
+        "seasonsCount": { "type": "integer", "minimum": 1 },
+        "totalEpisodes": { "type": "integer", "minimum": 1 },
+        "rating": { "type": "string" },
+        "description": { "type": "string" },
+        "posterUrl": { "type": "string" },
+        "isPublished": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "categoryId", "seasonsCount", "isPublished"]
+    },
+    "seasons": {
+      "title": "Season",
+      "description": "Specific season under a TV Series",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "seriesId": { "type": "string" },
+        "seasonNumber": { "type": "integer", "minimum": 1 },
+        "title": { "type": "string" },
+        "episodesCount": { "type": "integer", "minimum": 1 },
+        "releaseYear": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "seriesId", "seasonNumber", "episodesCount"]
+    },
+    "episodes": {
+      "title": "Episode",
+      "description": "Individual episode within a series season",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "seriesId": { "type": "string" },
+        "seasonId": { "type": "string" },
+        "episodeNumber": { "type": "integer", "minimum": 1 },
+        "title": { "type": "string" },
+        "durationMinutes": { "type": "integer", "minimum": 1 },
+        "description": { "type": "string" },
+        "isPublished": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "seriesId", "seasonId", "episodeNumber", "title", "isPublished"]
+    },
+    "categories": {
+      "title": "Category",
+      "description": "Taxonomy categories for Channels, Movies, and Series",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "slug": { "type": "string" },
+        "mediaType": { "type": "string", "enum": ["LIVE_TV", "MOVIE", "SERIES"] },
+        "icon": { "type": "string" },
+        "displayOrder": { "type": "integer" },
+        "isEnabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "slug", "mediaType", "isEnabled"]
+    },
+    "favorites": {
+      "title": "Favorite",
+      "description": "Subscriber bookmarked media items",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "itemId": { "type": "string" },
+        "itemType": { "type": "string", "enum": ["CHANNEL", "MOVIE", "SERIES"] },
+        "addedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "itemId", "itemType", "addedAt"]
+    },
+    "watch_history": {
+      "title": "WatchHistory",
+      "description": "Subscriber playback progress and resume points",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "itemId": { "type": "string" },
+        "itemType": { "type": "string", "enum": ["MOVIE", "SERIES", "CHANNEL"] },
+        "progressSeconds": { "type": "integer", "minimum": 0 },
+        "totalDurationSeconds": { "type": "integer", "minimum": 0 },
+        "completed": { "type": "boolean" },
+        "lastWatchedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "itemId", "itemType", "progressSeconds", "lastWatchedAt"]
+    },
+    "devices": {
+      "title": "Device",
+      "description": "Registered subscriber device instances enforcing concurrent limits",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "deviceId": { "type": "string" },
+        "deviceName": { "type": "string" },
+        "platform": { "type": "string", "enum": ["ANDROID", "WEB", "IOS", "ANDROID_TV"] },
+        "lastActiveAt": { "type": "string", "format": "date-time" },
+        "ipAddress": { "type": "string" },
+        "userAgent": { "type": "string" },
+        "isRevoked": { "type": "boolean" },
+        "registeredAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "deviceId", "deviceName", "platform", "isRevoked", "registeredAt"]
+    },
+    "app_settings": {
+      "title": "AppSettings",
+      "description": "System-wide streaming and platform configurations",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "maintenanceMode": { "type": "boolean" },
+        "minSupportedVersion": { "type": "string" },
+        "announcementTitle": { "type": "string" },
+        "announcementMessage": { "type": "string" },
+        "supportEmail": { "type": "string", "format": "email" },
+        "allowNewRegistrations": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "maintenanceMode", "allowNewRegistrations", "updatedAt"]
+    },
+    "media": {
+      "title": "MediaAsset",
+      "description": "Platform graphical and promotional media assets",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "fileName": { "type": "string" },
+        "mimeType": { "type": "string" },
+        "sizeBytes": { "type": "integer" },
+        "storagePath": { "type": "string" },
+        "publicUrl": { "type": "string" },
+        "uploadedBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "fileName", "mimeType", "storagePath", "publicUrl", "createdAt"]
+    },
+    "activity_logs": {
+      "title": "ActivityLog",
+      "description": "Administrative actions audit log",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "adminId": { "type": "string" },
+        "adminEmail": { "type": "string" },
+        "action": { "type": "string" },
+        "resourceType": { "type": "string" },
+        "resourceId": { "type": "string" },
+        "details": { "type": "string" },
+        "ipAddress": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "adminId", "adminEmail", "action", "resourceType", "timestamp"]
+    },
+    "connection_logs": {
+      "title": "ConnectionLog",
+      "description": "Streaming sessions and device heartbeat log",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "deviceId": { "type": "string" },
+        "ipAddress": { "type": "string" },
+        "eventType": { "type": "string", "enum": ["LOGIN", "LOGOUT", "STREAM_START", "STREAM_END", "LIMIT_EXCEEDED"] },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "deviceId", "eventType", "timestamp"]
+    }
+  }
+}

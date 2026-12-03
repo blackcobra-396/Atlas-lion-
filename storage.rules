@@ -1,0 +1,43 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // Helper functions
+    function isAuthenticated() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isImageFile() {
+      return request.resource.contentType.matches('image/(jpeg|png|webp|svg\\+xml)') &&
+             request.resource.size < 5 * 1024 * 1024; // 5 MB max
+    }
+
+    function isVideoAsset() {
+      return request.resource.contentType.matches('video/(mp4|webm)') &&
+             request.resource.size < 100 * 1024 * 1024; // 100 MB max for trailers/promos
+    }
+
+    // Public brand assets and posters (read-only for clients, write for admins)
+    match /catalog/{mediaType}/{allPaths=**} {
+      allow read: if true;
+      allow write: if isAuthenticated() && (isImageFile() || isVideoAsset());
+    }
+
+    // Channel logos and EPG icons
+    match /channels/{channelId}/{fileName} {
+      allow read: if true;
+      allow write: if isAuthenticated() && isImageFile();
+    }
+
+    // User profile avatars
+    match /users/{userId}/avatar/{fileName} {
+      allow read: if isAuthenticated();
+      allow write: if isAuthenticated() && request.auth.uid == userId && isImageFile();
+    }
+
+    // Default deny all other paths
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

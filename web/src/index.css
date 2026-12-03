@@ -1,0 +1,51 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --color-atlas-gold: #D4AF37;
+  --color-atlas-gold-light: #E8CA65;
+  --color-atlas-violet: #8050A9;
+  --color-atlas-violet-dark: #4C276D;
+  --color-atlas-black: #08080B;
+  --color-atlas-surface: #13121A;
+  --color-atlas-card: #1D1B28;
+  --color-atlas-text-primary: #FFFFFF;
+  --color-atlas-text-secondary: #A8A5B0;
+}
+
+body {
+  background: linear-gradient(180deg, #0E0A19 0%, #08080B 50%, #09070F 100%);
+  color: #FFFFFF;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  margin: 0;
+  padding: 0;
+  overflow-x: hidden;
+  min-height: 100vh;
+}
+
+/* Smart TV / Keyboard Focus Rings */
+.atlas-focusable:focus-visible {
+  outline: 2px solid #D4AF37;
+  outline-offset: 2px;
+  transform: scale(1.025);
+}
+
+/* Custom scrollbars matching premium dark theme */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #08080B;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #282537;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #D4AF37;
+}

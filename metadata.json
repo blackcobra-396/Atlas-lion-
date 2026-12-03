@@ -1,0 +1,6 @@
+{
+  "name": "ATLAS LION",
+  "description": "Professional IPTV streaming platform and client application with premium gold and violet visual identity.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
