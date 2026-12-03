@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.util.Base64
 
 plugins {
   alias(libs.plugins.android.application)
@@ -33,7 +34,30 @@ android {
       keyPassword = System.getenv("KEY_PASSWORD")
     }
     create("debugConfig") {
-      storeFile = file("${rootDir}/debug.keystore")
+      val debugKeystoreFile = file("${rootDir}/debug.keystore")
+      if (!debugKeystoreFile.exists()) {
+        val base64KeystoreFile = file("${rootDir}/debug.keystore.base64")
+        if (base64KeystoreFile.exists()) {
+          val decoded = Base64.getMimeDecoder().decode(base64KeystoreFile.readText())
+          debugKeystoreFile.writeBytes(decoded)
+        } else {
+          val javaHomeKeytool = file("${System.getProperty("java.home")}/bin/keytool")
+          val keytoolBin = if (javaHomeKeytool.exists()) javaHomeKeytool.absolutePath else "keytool"
+          ProcessBuilder(
+            keytoolBin,
+            "-genkeypair",
+            "-keystore", debugKeystoreFile.absolutePath,
+            "-storepass", "android",
+            "-alias", "androiddebugkey",
+            "-keypass", "android",
+            "-keyalg", "RSA",
+            "-keysize", "2048",
+            "-validity", "10000",
+            "-dname", "CN=Android Debug,O=Android,C=US"
+          ).redirectErrorStream(true).start().waitFor()
+        }
+      }
+      storeFile = debugKeystoreFile
       storePassword = "android"
       keyAlias = "androiddebugkey"
       keyPassword = "android"
