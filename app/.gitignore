@@ -1,1 +1,7 @@
 /build
+build/
+*.apk
+*.aab
+*.keystore
+*.jks
+google-services.json

@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-apk:
     name: Build Android Debug APK
@@ -20,13 +23,53 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Build Android Debug APK
+      - name: Locate Android Project & Build Debug APK
+        id: build
         run: |
-          if [ -f ./gradlew ]; then chmod +x ./gradlew; fi
+          ANDROID_DIR=""
+          if [ -f "./gradlew" ] || [ -f "./settings.gradle.kts" ] || [ -f "./settings.gradle" ]; then
+            ANDROID_DIR="."
+          else
+            FOUND_BUILD=$(find . -maxdepth 4 \( -path "*/app/build.gradle.kts" -o -path "*/app/build.gradle" -o -name "gradlew" \) | head -n 1 || true)
+            if [ -n "$FOUND_BUILD" ]; then
+              if [ "$(basename "$FOUND_BUILD")" = "gradlew" ]; then
+                ANDROID_DIR="$(dirname "$FOUND_BUILD")"
+              else
+                ANDROID_DIR="$(dirname "$(dirname "$FOUND_BUILD")")"
+              fi
+            fi
+          fi
+
+          if [ -z "$ANDROID_DIR" ]; then
+            echo "::error::Projet Android introuvable dans le dépôt."
+            exit 1
+          fi
+
+          echo "Android project directory: $ANDROID_DIR"
+          cd "$ANDROID_DIR"
+
+          if [ -f "./gradlew" ]; then
+            sed -i 's/\r$//' ./gradlew
+            chmod +x ./gradlew
+          elif command -v gradle >/dev/null 2>&1; then
+            gradle wrapper --gradle-version 9.3.1
+            chmod +x ./gradlew
+          else
+            echo "::error::Ni ./gradlew ni gradle ne sont disponibles."
+            exit 1
+          fi
+
           ./gradlew assembleDebug
+
+          if [ "$ANDROID_DIR" = "." ]; then
+            echo "apk_dir=app/build/outputs/apk/debug" >> "$GITHUB_OUTPUT"
+          else
+            CLEAN_DIR="${ANDROID_DIR#./}"
+            echo "apk_dir=${CLEAN_DIR}/app/build/outputs/apk/debug" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: atlas-lion-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: ${{ steps.build.outputs.apk_dir }}/*.apk
