@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-apk:
@@ -89,3 +89,24 @@ jobs:
         with:
           name: atlas-lion-debug-apk
           path: ${{ steps.build.outputs.apk_dir }}/*.apk
+
+      - name: Prepare Release APK
+        run: |
+          APK_PATH=$(find "${{ steps.build.outputs.apk_dir }}" -maxdepth 1 -name "*.apk" | head -n 1)
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "::error::Aucun APK trouvé dans ${{ steps.build.outputs.apk_dir }}"
+            exit 1
+          fi
+          cp "$APK_PATH" "${{ github.workspace }}/atlas-lion.apk"
+
+      - name: Publish Debug APK to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-debug
+          name: "ATLAS LION (Latest Debug)"
+          prerelease: true
+          overwrite_files: true
+          generate_release_notes: true
+          files: atlas-lion.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
