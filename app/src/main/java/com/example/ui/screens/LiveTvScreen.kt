@@ -99,7 +99,7 @@ fun LiveTvScreen(
             // Au retour du plein écran, refocaliser la première chaîne
             initialFocusDone = false
         } else if (!initialFocusDone && displayedChannels.isNotEmpty()) {
-            if (runCatching { firstChannelFocusRequester.requestFocus() }.getOrDefault(false)) {
+            if (runCatching { firstChannelFocusRequester.requestFocus(); true }.getOrDefault(false)) {
                 initialFocusDone = true
             }
         }

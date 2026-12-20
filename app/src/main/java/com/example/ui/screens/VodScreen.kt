@@ -126,7 +126,7 @@ fun VodScreen(
     var initialFocusDone by remember { mutableStateOf(false) }
     LaunchedEffect(displayedItems.firstOrNull()?.id) {
         if (!initialFocusDone && displayedItems.isNotEmpty()) {
-            if (runCatching { firstPosterFocusRequester.requestFocus() }.getOrDefault(false)) {
+            if (runCatching { firstPosterFocusRequester.requestFocus(); true }.getOrDefault(false)) {
                 initialFocusDone = true
             }
         }
