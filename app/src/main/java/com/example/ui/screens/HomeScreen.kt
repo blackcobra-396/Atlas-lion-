@@ -1,26 +1,23 @@
 package com.example.ui.screens
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
-import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -29,7 +26,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -43,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.model.*
+import com.example.ui.components.atlasFocusRing
 import com.example.ui.theme.*
 import java.text.SimpleDateFormat
 import java.util.*
@@ -74,16 +74,11 @@ fun HomeScreen(
     isCatalogRefreshing: Boolean = false,
     onRefreshCatalog: () -> Unit = onReloadContent
 ) {
-    var currentTimeString by remember { mutableStateOf("") }
     var refreshToastMessage by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) {
-        val sdf = SimpleDateFormat("hh:mm a  MMM dd, yyyy", Locale.getDefault())
-        while (true) {
-            currentTimeString = sdf.format(Date())
-            kotlinx.coroutines.delay(10000)
-        }
-    }
+    // Compteurs mémorisés (évite de rescanner le catalogue à chaque recomposition)
+    val movieCount = remember(vodItems) { vodItems.count { it.type == MediaType.MOVIE } }
+    val seriesCount = remember(vodItems) { vodItems.count { it.type == MediaType.SERIES } }
 
     LaunchedEffect(refreshToastMessage) {
         if (refreshToastMessage != null) {
@@ -129,17 +124,23 @@ fun HomeScreen(
             .testTag("home_screen_lazy_column")
     ) {
         val isLandscapeOrWide = maxWidth >= 600.dp
-        val scrollState = rememberScrollState()
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(scrollState)
-                .padding(horizontal = if (isLandscapeOrWide) 28.dp else 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.SpaceBetween
+        // Focus initial D-pad : première carte héros (TV EN DIRECT)
+        val heroFocusRequester = remember { FocusRequester() }
+        LaunchedEffect(Unit) {
+            runCatching { heroFocusRequester.requestFocus() }
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                horizontal = if (isLandscapeOrWide) 28.dp else 14.dp,
+                vertical = 10.dp
+            )
         ) {
+            item(key = "home_header") {
             Column {
-                // 1. TOP HEADER BAR (Smarters Reference: ATLAS LION Logo, Time, Search & Action Icons)
+                // 1. TOP HEADER BAR (ATLAS LION Logo, Time, Search & Action Icons)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -157,13 +158,8 @@ fun HomeScreen(
                             compact = !isLandscapeOrWide
                         )
 
-                        if (currentTimeString.isNotEmpty() && isLandscapeOrWide) {
-                            Text(
-                                text = currentTimeString,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = AtlasTextSecondary
-                            )
+                        if (isLandscapeOrWide) {
+                            HomeClockText(fontSize = 13.sp)
                         }
                     }
 
@@ -180,6 +176,7 @@ fun HomeScreen(
                         }
 
                         // Main Search Pill / Button
+                        val searchPillInteraction = remember { MutableInteractionSource() }
                         Surface(
                             shape = RoundedCornerShape(20.dp),
                             color = AtlasSurface.copy(alpha = 0.7f),
@@ -188,7 +185,8 @@ fun HomeScreen(
                                 AtlasViolet.copy(alpha = 0.45f)
                             ),
                             modifier = Modifier
-                                .clickable { onSearchClick() }
+                                .atlasFocusRing(searchPillInteraction, RoundedCornerShape(20.dp))
+                                .clickable(interactionSource = searchPillInteraction, indication = null) { onSearchClick() }
                                 .testTag("home_search_button")
                         ) {
                             Row(
@@ -242,10 +240,13 @@ fun HomeScreen(
                             }
                         }
 
+                        val profileInteraction = remember { MutableInteractionSource() }
                         IconButton(
                             onClick = onExploreProfile,
+                            interactionSource = profileInteraction,
                             modifier = Modifier
                                 .size(if (isLandscapeOrWide) 40.dp else 36.dp)
+                                .atlasFocusRing(profileInteraction, CircleShape)
                                 .testTag("home_profile_button")
                         ) {
                             Icon(
@@ -256,10 +257,13 @@ fun HomeScreen(
                             )
                         }
 
+                        val favoritesInteraction = remember { MutableInteractionSource() }
                         IconButton(
                             onClick = onExploreFavorites,
+                            interactionSource = favoritesInteraction,
                             modifier = Modifier
                                 .size(if (isLandscapeOrWide) 40.dp else 36.dp)
+                                .atlasFocusRing(favoritesInteraction, CircleShape)
                                 .testTag("home_favorites_button")
                         ) {
                             Icon(
@@ -284,10 +288,13 @@ fun HomeScreen(
                             }
                         }
 
+                        val xtreamInteraction = remember { MutableInteractionSource() }
                         IconButton(
                             onClick = onXtreamLoginClick,
+                            interactionSource = xtreamInteraction,
                             modifier = Modifier
                                 .size(if (isLandscapeOrWide) 40.dp else 36.dp)
+                                .atlasFocusRing(xtreamInteraction, CircleShape)
                                 .testTag("home_xtream_switch_button")
                         ) {
                             Icon(
@@ -308,16 +315,7 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (currentTimeString.isNotEmpty()) {
-                            Text(
-                                text = currentTimeString,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = AtlasTextSecondary
-                            )
-                        } else {
-                            Spacer(modifier = Modifier.width(1.dp))
-                        }
+                        HomeClockText(fontSize = 11.sp)
 
                         MiseAJourButton(
                             isRefreshing = isCatalogRefreshing,
@@ -327,7 +325,10 @@ fun HomeScreen(
                 }
 
                 Spacer(modifier = Modifier.height(if (isLandscapeOrWide) 22.dp else 14.dp))
+            }
+            }
 
+            item(key = "home_hero_cards") {
                 // 2. THE 3 MAJOR HERO CARDS (TV EN DIRECT, FILMS, SERIES) - Black, Violet & Gold Palette
                 if (isLandscapeOrWide) {
                     Row(
@@ -336,7 +337,7 @@ fun HomeScreen(
                             .height(240.dp),
                         horizontalArrangement = Arrangement.spacedBy(18.dp)
                     ) {
-                        SmartersHeroCard(
+                        AtlasHeroCard(
                             title = "TV EN DIRECT",
                             subtitleCount = "${channels.size} chaînes",
                             icon = Icons.Default.Tv,
@@ -352,12 +353,13 @@ fun HomeScreen(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
+                                .focusRequester(heroFocusRequester)
                                 .testTag("hero_card_live")
                         )
 
-                        SmartersHeroCard(
+                        AtlasHeroCard(
                             title = "FILMS",
-                            subtitleCount = "${vodItems.count { it.type == MediaType.MOVIE }} titres",
+                            subtitleCount = "$movieCount titres",
                             icon = Icons.Default.PlayCircleFilled,
                             gradientBrush = Brush.verticalGradient(
                                 listOf(Color(0xFFE3BE4A), Color(0xFFA68018), Color(0xFF473509))
@@ -374,9 +376,9 @@ fun HomeScreen(
                                 .testTag("hero_card_movies")
                         )
 
-                        SmartersHeroCard(
+                        AtlasHeroCard(
                             title = "SERIES",
-                            subtitleCount = "${vodItems.count { it.type == MediaType.SERIES }} séries",
+                            subtitleCount = "$seriesCount séries",
                             icon = Icons.Default.MovieFilter,
                             gradientBrush = Brush.verticalGradient(
                                 listOf(Color(0xFF6B3FA0), Color(0xFF391C5E), Color(0xFF170B29))
@@ -399,7 +401,7 @@ fun HomeScreen(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        SmartersHeroCard(
+                        AtlasHeroCard(
                             title = "TV EN DIRECT",
                             subtitleCount = "${channels.size} chaînes",
                             icon = Icons.Default.Tv,
@@ -415,12 +417,13 @@ fun HomeScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(164.dp)
+                                .focusRequester(heroFocusRequester)
                                 .testTag("hero_card_live")
                         )
 
-                        SmartersHeroCard(
+                        AtlasHeroCard(
                             title = "FILMS",
-                            subtitleCount = "${vodItems.count { it.type == MediaType.MOVIE }} titres",
+                            subtitleCount = "$movieCount titres",
                             icon = Icons.Default.PlayCircleFilled,
                             gradientBrush = Brush.verticalGradient(
                                 listOf(Color(0xFFE3BE4A), Color(0xFFA68018), Color(0xFF473509))
@@ -437,9 +440,9 @@ fun HomeScreen(
                                 .testTag("hero_card_movies")
                         )
 
-                        SmartersHeroCard(
+                        AtlasHeroCard(
                             title = "SERIES",
-                            subtitleCount = "${vodItems.count { it.type == MediaType.SERIES }} séries",
+                            subtitleCount = "$seriesCount séries",
                             icon = Icons.Default.MovieFilter,
                             gradientBrush = Brush.verticalGradient(
                                 listOf(Color(0xFF6B3FA0), Color(0xFF391C5E), Color(0xFF170B29))
@@ -459,7 +462,9 @@ fun HomeScreen(
                 }
 
                 Spacer(modifier = Modifier.height(14.dp))
+            }
 
+            item(key = "home_secondary_cards") {
                 // 3. THE 3 SECONDARY ACTION CARDS ROW (LIVE AVEC EPG, MULTI-ECRANS, RATTRAPER)
                 Row(
                     modifier = Modifier
@@ -467,7 +472,7 @@ fun HomeScreen(
                         .height(if (isLandscapeOrWide) 58.dp else 54.dp),
                     horizontalArrangement = Arrangement.spacedBy(if (isLandscapeOrWide) 16.dp else 8.dp)
                 ) {
-                    SmartersSecondaryCard(
+                    AtlasSecondaryCard(
                         title = "LIVE AVEC EPG",
                         icon = Icons.Default.MenuBook,
                         onClick = onExploreLive,
@@ -475,7 +480,7 @@ fun HomeScreen(
                         modifier = Modifier.weight(1f)
                     )
 
-                    SmartersSecondaryCard(
+                    AtlasSecondaryCard(
                         title = "MULTI-ECRANS",
                         icon = Icons.Default.GridView,
                         onClick = onExploreFavorites,
@@ -483,7 +488,7 @@ fun HomeScreen(
                         modifier = Modifier.weight(1f)
                     )
 
-                    SmartersSecondaryCard(
+                    AtlasSecondaryCard(
                         title = "RATTRAPER",
                         icon = Icons.Default.History,
                         onClick = onExploreLive,
@@ -493,6 +498,7 @@ fun HomeScreen(
                 }
             }
 
+            item(key = "home_toast") {
             // Quick notification badge if active
             if (refreshToastMessage != null) {
                 Surface(
@@ -500,7 +506,8 @@ fun HomeScreen(
                     color = AtlasSurface,
                     border = androidx.compose.foundation.BorderStroke(1.dp, AtlasGold),
                     modifier = Modifier
-                        .align(Alignment.CenterHorizontally)
+                        .fillMaxWidth()
+                        .wrapContentWidth(Alignment.CenterHorizontally)
                         .padding(top = 12.dp)
                 ) {
                     Text(
@@ -512,7 +519,9 @@ fun HomeScreen(
                     )
                 }
             }
+            }
 
+            item(key = "home_footer") {
             // 4. BOTTOM FOOTER STATUS (Expiration on Left, Connected User on Right)
             Row(
                 modifier = Modifier
@@ -545,7 +554,31 @@ fun HomeScreen(
                     )
                 }
             }
+            }
         }
+    }
+}
+
+/** Horloge isolée : son tick ne recompose qu'elle-même. */
+@Composable
+private fun HomeClockText(fontSize: androidx.compose.ui.unit.TextUnit) {
+    var currentTimeString by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        val sdf = SimpleDateFormat("hh:mm a  MMM dd, yyyy", Locale.getDefault())
+        while (true) {
+            currentTimeString = sdf.format(Date())
+            kotlinx.coroutines.delay(10000)
+        }
+    }
+    if (currentTimeString.isNotEmpty()) {
+        Text(
+            text = currentTimeString,
+            fontSize = fontSize,
+            fontWeight = FontWeight.Medium,
+            color = AtlasTextSecondary
+        )
+    } else {
+        Spacer(modifier = Modifier.width(1.dp))
     }
 }
 
@@ -558,11 +591,13 @@ fun AtlasLionTvEmblem(
     modifier: Modifier = Modifier,
     compact: Boolean = false
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
     Surface(
         color = Color.Transparent,
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
-            .clickable { onClick() }
+            .atlasFocusRing(interactionSource, RoundedCornerShape(10.dp))
+            .clickable(interactionSource = interactionSource, indication = null) { onClick() }
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -612,11 +647,12 @@ fun AtlasLionTvEmblem(
 }
 
 /**
- * Smarters Hero Card (TV EN DIRECT, FILMS, SERIES) in Black, Violet & Gold identity.
+ * Atlas Hero Card (TV EN DIRECT, FILMS, SERIES) in Black, Violet & Gold identity.
  * Centered giant icon, bold title, and bottom dark translucent update bar with circular refresh action.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun SmartersHeroCard(
+fun AtlasHeroCard(
     title: String,
     subtitleCount: String,
     icon: ImageVector,
@@ -628,21 +664,23 @@ fun SmartersHeroCard(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
-    val isHovered by interactionSource.collectIsHoveredAsState()
-    val scale by animateFloatAsState(targetValue = if (isFocused || isHovered) 1.025f else 1.0f, label = "heroCardScale")
-    val borderColor by animateColorAsState(
-        targetValue = if (isFocused) AtlasGold else if (isHovered) AtlasGoldLight else accentBorderColor,
-        label = "heroBorder"
-    )
 
+    // Un seul arrêt D-pad ; appui long = actualiser. Focus net instantané,
+    // sans animation d'échelle ni de couleur.
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = Color.Transparent,
-        border = androidx.compose.foundation.BorderStroke(if (isFocused || isHovered) 2.2.dp else 1.dp, borderColor),
+        border = androidx.compose.foundation.BorderStroke(
+            if (isFocused) 3.dp else 1.dp,
+            if (isFocused) AtlasGold else accentBorderColor
+        ),
         modifier = modifier
-            .scale(scale)
-            .focusable(interactionSource = interactionSource)
-            .clickable(interactionSource = interactionSource, indication = null) { onClick() }
+            .combinedClickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+                onLongClick = onRefreshClick
+            )
     ) {
         Box(
             modifier = Modifier
@@ -723,6 +761,7 @@ fun SmartersHeroCard(
                         border = androidx.compose.foundation.BorderStroke(1.dp, AtlasGold.copy(alpha = 0.7f)),
                         modifier = Modifier
                             .size(28.dp)
+                            .focusProperties { canFocus = false }
                             .clickable { onRefreshClick() }
                     ) {
                         Box(contentAlignment = Alignment.Center) {
@@ -741,11 +780,11 @@ fun SmartersHeroCard(
 }
 
 /**
- * Smarters Secondary Action Card (LIVE AVEC EPG, MULTI-ECRANS, RATTRAPER)
+ * Atlas Secondary Action Card (LIVE AVEC EPG, MULTI-ECRANS, RATTRAPER)
  * Sleek dark obsidian-violet pill with gold border and crisp white typography.
  */
 @Composable
-fun SmartersSecondaryCard(
+fun AtlasSecondaryCard(
     title: String,
     icon: ImageVector,
     onClick: () -> Unit,
@@ -754,21 +793,16 @@ fun SmartersSecondaryCard(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
-    val isHovered by interactionSource.collectIsHoveredAsState()
-    val scale by animateFloatAsState(targetValue = if (isFocused || isHovered) 1.03f else 1.0f, label = "secScale")
-    val borderColor by animateColorAsState(
-        targetValue = if (isFocused) AtlasGold else if (isHovered) AtlasGoldLight else AtlasViolet.copy(alpha = 0.6f),
-        label = "secBorder"
-    )
 
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = Color(0xFF191528),
-        border = androidx.compose.foundation.BorderStroke(if (isFocused || isHovered) 1.8.dp else 1.dp, borderColor),
+        color = if (isFocused) Color(0xFF241C3D) else Color(0xFF191528),
+        border = androidx.compose.foundation.BorderStroke(
+            if (isFocused) 2.5.dp else 1.dp,
+            if (isFocused) AtlasGold else AtlasViolet.copy(alpha = 0.6f)
+        ),
         modifier = modifier
             .fillMaxHeight()
-            .scale(scale)
-            .focusable(interactionSource = interactionSource)
             .clickable(interactionSource = interactionSource, indication = null) { onClick() }
     ) {
         Row(
@@ -813,33 +847,30 @@ fun MiseAJourButton(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
-    val isHovered by interactionSource.collectIsHoveredAsState()
 
-    val infiniteTransition = rememberInfiniteTransition(label = "catalogRefreshTransition")
-    val spinAngle by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "catalogRefreshRotation"
-    )
-    val rotation = if (isRefreshing) spinAngle else 0f
-    val borderColor by animateColorAsState(
-        targetValue = if (isRefreshing || isFocused || isHovered) AtlasGold else AtlasViolet.copy(alpha = 0.45f),
-        label = "miseAJourBorder"
-    )
+    // Transition infinie créée uniquement pendant l'actualisation.
+    val rotation = if (isRefreshing) {
+        val infiniteTransition = rememberInfiniteTransition(label = "catalogRefreshTransition")
+        val spinAngle by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 900, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "catalogRefreshRotation"
+        )
+        spinAngle
+    } else 0f
 
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = AtlasSurface.copy(alpha = 0.7f),
         border = androidx.compose.foundation.BorderStroke(
-            width = if (isFocused || isHovered) 1.4.dp else 0.8.dp,
-            color = borderColor
+            width = if (isFocused) 2.5.dp else 0.8.dp,
+            color = if (isRefreshing || isFocused) AtlasGold else AtlasViolet.copy(alpha = 0.45f)
         ),
         modifier = modifier
-            .focusable(interactionSource = interactionSource)
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,

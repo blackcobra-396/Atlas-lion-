@@ -95,7 +95,7 @@ fun AdminPortalScreen(
                             color = AtlasGold
                         )
                         Text(
-                            text = "Role: ${admin?.role?.name ?: "ADMIN"} • ${admin?.email ?: "admin@atlaslion.tv"}",
+                            text = "Role: ${admin?.role?.name ?: "ADMIN"} • ${admin?.email ?: ""}",
                             fontSize = 10.sp,
                             color = AtlasTextSecondary
                         )

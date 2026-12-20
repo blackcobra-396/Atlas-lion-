@@ -69,8 +69,8 @@ data class UserProfile(
     val status: AccountStatus = AccountStatus.ACTIVE,
     val activeSubscriptionId: String? = null,
     val role: UserRole = UserRole.SUBSCRIBER,
-    val subscriptionTier: String = "12-Month Premium",
-    val expiryDate: String = "2026-12-31",
+    val subscriptionTier: String = "",
+    val expiryDate: String = "",
     val activeDevices: Int = 1,
     val maxDevices: Int = 3,
     val isAutoRenew: Boolean = true,
@@ -115,7 +115,7 @@ data class Subscription(
     val endDate: String,
     val autoRenew: Boolean = true,
     val maxDevices: Int = 2,
-    val paymentReference: String = "PAY-REF-ATLAS",
+    val paymentReference: String = "",
     val createdAt: String = "2025-01-01T00:00:00Z",
     val updatedAt: String = "2025-01-01T00:00:00Z"
 )
@@ -178,7 +178,9 @@ data class LiveChannel(
     val logoUrl: String? = null,
     val isPublished: Boolean = true,
     val providerId: String? = null,
-    val streamUrl: String? = null
+    val streamUrl: String? = null,
+    /** Xtream `category_id` this channel was loaded from, when known. */
+    val categoryId: String? = null
 )
 
 // ==========================================
@@ -197,8 +199,12 @@ data class VodItem(
     val isFavorite: Boolean = false,
     val episodesCount: Int? = null,
     val isPublished: Boolean = true,
+    /** Poster URL: Xtream `movie_image`/`stream_icon` for movies, `cover` for series. */
     val posterUrl: String? = null,
-    val streamUrl: String? = null
+    val streamUrl: String? = null,
+    /** Xtream `category_id` this item was loaded from, when known. */
+    val categoryId: String? = null,
+    val backdropUrl: String? = null
 )
 
 // ==========================================
@@ -213,7 +219,11 @@ data class SeriesItem(
     val totalEpisodes: Int,
     val rating: String,
     val description: String,
-    val isPublished: Boolean = true
+    val isPublished: Boolean = true,
+    /** Poster URL from Xtream `cover` (fallbacks: `stream_icon`, `movie_image`). */
+    val posterUrl: String? = null,
+    val backdropUrl: String? = null,
+    val categoryId: String? = null
 )
 
 data class SeriesSeason(
@@ -237,7 +247,9 @@ data class SeriesEpisode(
     val isPublished: Boolean = true,
     val streamUrl: String? = null,
     val containerExtension: String = "mp4",
-    val rating: String? = null
+    val rating: String? = null,
+    /** Episode still URL from Xtream episode `info.movie_image`/`info.cover`, when provided. */
+    val posterUrl: String? = null
 )
 
 data class SeriesDetails(
@@ -316,8 +328,8 @@ data class PlatformSettings(
     val maintenanceMode: Boolean = false,
     val minSupportedVersion: String = "1.0.0",
     val announcementTitle: String = "Welcome to ATLAS LION",
-    val announcementMessage: String = "Enjoy premium 4K Ultra HD and FHD streaming.",
-    val supportEmail: String = "support@atlaslion.tv",
+    val announcementMessage: String = "Connect your own Xtream Codes account to load your catalog.",
+    val supportEmail: String = "",
     val allowNewRegistrations: Boolean = true,
     val updatedAt: String = "2025-01-01T00:00:00Z"
 )
@@ -443,7 +455,9 @@ data class XtreamVodStream(
     val categoryId: String?,
     val containerExtension: String? = "mp4",
     val customSid: String?,
-    val directSource: String = ""
+    val directSource: String = "",
+    /** Xtream `movie_image`, when the panel provides it alongside `stream_icon`. */
+    val movieImage: String? = null
 )
 
 data class XtreamSeriesStream(
@@ -459,6 +473,7 @@ data class XtreamSeriesStream(
     val lastModified: String?,
     val rating: String?,
     val rating5Based: Double? = null,
-    val categoryId: String?
+    val categoryId: String?,
+    val backdropUrl: String? = null
 )
 

@@ -1,8 +1,10 @@
 package com.example.data
 
 import com.example.model.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -21,7 +23,7 @@ class XtreamCodesService(
 ) {
 
     companion object {
-        private const val USER_AGENT = "IPTVSmartersPro/3.0.0 (Android)"
+        const val USER_AGENT = "Atlas Lion/1.0 (Android)"
     }
 
     /**
@@ -39,6 +41,62 @@ class XtreamCodesService(
     }
 
     /**
+     * Builds a player_api.php URL with properly encoded credentials/parameters,
+     * so passwords containing characters such as `&`, `#` or spaces still work.
+     */
+    private fun playerApiUrl(
+        server: String,
+        username: String,
+        password: String,
+        action: String? = null,
+        extraParams: Map<String, String> = emptyMap()
+    ): String {
+        val base = server.toHttpUrlOrNull()
+        if (base == null) {
+            val actionParam = if (action != null) "&action=$action" else ""
+            val extra = extraParams.entries.joinToString("") { "&${it.key}=${it.value}" }
+            return "$server/player_api.php?username=$username&password=$password$actionParam$extra"
+        }
+        val builder = base.newBuilder()
+            .addPathSegment("player_api.php")
+            .addQueryParameter("username", username)
+            .addQueryParameter("password", password)
+        if (action != null) builder.addQueryParameter("action", action)
+        extraParams.forEach { (key, value) -> builder.addQueryParameter(key, value) }
+        return builder.build().toString()
+    }
+
+    /** Builds a playback URL (`/live|movie|series/{user}/{password}/{file}`) with encoded segments. */
+    private fun streamUrl(server: String, kind: String, username: String, password: String, fileName: String): String {
+        val base = server.toHttpUrlOrNull() ?: return "$server/$kind/$username/$password/$fileName"
+        return base.newBuilder()
+            .addPathSegment(kind)
+            .addPathSegment(username)
+            .addPathSegment(password)
+            .addPathSegment(fileName)
+            .build().toString()
+    }
+
+    /** Resolves a possibly relative image URL returned by a panel against the server origin. */
+    private fun resolveImageUrl(server: String, raw: String?): String? {
+        val value = raw?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) } ?: return null
+        return when {
+            value.startsWith("http://", ignoreCase = true) ||
+                value.startsWith("https://", ignoreCase = true) ||
+                value.startsWith("data:", ignoreCase = true) -> value
+            value.startsWith("//") -> {
+                val scheme = server.substringBefore("://", "http")
+                "$scheme:$value"
+            }
+            value.startsWith("/") -> {
+                val origin = server.toHttpUrlOrNull()?.let { "${it.scheme}://${it.host}:${it.port}" }
+                if (origin != null) "$origin$value" else value
+            }
+            else -> value
+        }
+    }
+
+    /**
      * Authenticates with the Xtream Codes server.
      * Endpoint: {serverUrl}/player_api.php?username={username}&password={password}
      */
@@ -47,7 +105,7 @@ class XtreamCodesService(
         val user = credentials.username.trim()
         val pass = credentials.password
 
-        val url = "$server/player_api.php?username=$user&password=$pass"
+        val url = playerApiUrl(server, user, pass)
 
         try {
             val request = Request.Builder()
@@ -126,6 +184,8 @@ class XtreamCodesService(
 
                 Result.success(accountInfo)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -140,6 +200,35 @@ class XtreamCodesService(
         return value.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
     }
 
+    /** Reads `category_id`, or the first entry of `category_ids`, or the category that was requested. */
+    private fun JSONObject.optCategoryId(requestedCategoryId: String? = null): String? {
+        optNonBlankString("category_id")?.let { return it }
+        optJSONArray("category_ids")?.let { arr ->
+            if (arr.length() > 0 && !arr.isNull(0)) {
+                arr.optString(0, "").trim()
+                    .takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+                    ?.let { return it }
+            }
+        }
+        return requestedCategoryId?.takeIf { it.isNotBlank() && it != "All" }
+    }
+
+    /** First non-blank image URL among [keys] (values may also be a JSON array, e.g. `backdrop_path`). */
+    private fun JSONObject.optImageUrl(server: String, vararg keys: String): String? {
+        for (key in keys) {
+            optNonBlankString(key)?.let { return resolveImageUrl(server, it) }
+            val array = optJSONArray(key)
+            if (array != null) {
+                for (i in 0 until array.length()) {
+                    if (!array.isNull(i)) {
+                        resolveImageUrl(server, array.optString(i, ""))?.let { return it }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
     /**
      * Resolves a stream's category name from explicit `category_name`, or `category_id` / `category_ids`
      * matched against the fetched Xtream category map, falling back to a default label.
@@ -147,18 +236,13 @@ class XtreamCodesService(
     private fun resolveCategoryName(
         item: JSONObject,
         categoryMap: Map<String, String>,
-        fallback: String
+        fallback: String,
+        requestedCategoryId: String? = null
     ): String {
         val explicitName = item.optNonBlankString("category_name")
         if (explicitName != null) return explicitName
 
-        val catId = item.optNonBlankString("category_id")
-            ?: item.optJSONArray("category_ids")?.let { arr ->
-                if (arr.length() > 0 && !arr.isNull(0)) {
-                    arr.optString(0, "").trim().takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
-                } else null
-            }
-
+        val catId = item.optCategoryId(requestedCategoryId)
         if (catId != null) {
             categoryMap[catId]?.takeIf { it.isNotBlank() }?.let { return it }
         }
@@ -172,7 +256,7 @@ class XtreamCodesService(
     ): Result<List<XtreamCategory>> = withContext(Dispatchers.IO) {
         val server = normalizeServerUrl(credentials.serverUrl)
         val user = credentials.username.trim()
-        val url = "$server/player_api.php?username=$user&password=${credentials.password}&action=$action"
+        val url = playerApiUrl(server, user, credentials.password, action)
 
         try {
             val request = Request.Builder().url(url).header("User-Agent", USER_AGENT).build()
@@ -198,6 +282,8 @@ class XtreamCodesService(
                 }
                 Result.success(categories)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -236,8 +322,8 @@ class XtreamCodesService(
         val server = normalizeServerUrl(credentials.serverUrl)
         val user = credentials.username.trim()
         val pass = credentials.password
-        val catParam = if (categoryId != null && categoryId != "All") "&category_id=$categoryId" else ""
-        val url = "$server/player_api.php?username=$user&password=$pass&action=get_live_streams$catParam"
+        val extra = if (categoryId != null && categoryId != "All") mapOf("category_id" to categoryId) else emptyMap()
+        val url = playerApiUrl(server, user, pass, "get_live_streams", extra)
 
         try {
             val request = Request.Builder().url(url).header("User-Agent", USER_AGENT).build()
@@ -254,8 +340,8 @@ class XtreamCodesService(
                     val item = jsonArray.optJSONObject(i) ?: continue
                     val streamId = item.optInt("stream_id", item.optString("stream_id", "0").toIntOrNull() ?: 0)
                     val name = item.optNonBlankString("name") ?: "Channel $streamId"
-                    val catName = resolveCategoryName(item, categoryMap, "Live TV")
-                    val logo = item.optNonBlankString("stream_icon")
+                    val catName = resolveCategoryName(item, categoryMap, "Live TV", categoryId)
+                    val logo = item.optImageUrl(server, "stream_icon", "logo", "icon")
                     val num = item.optInt("num", i + 1)
 
                     // Determine quality tag from stream name
@@ -266,7 +352,7 @@ class XtreamCodesService(
                     }
 
                     // Standard Xtream live stream playback URL (.ts or .m3u8)
-                    val streamUrl = "$server/live/$user/$pass/$streamId.ts"
+                    val streamUrl = streamUrl(server, "live", user, pass, "$streamId.ts")
 
                     channels.add(
                         LiveChannel(
@@ -282,12 +368,15 @@ class XtreamCodesService(
                             logoUrl = logo,
                             isPublished = true,
                             providerId = "xtream",
-                            streamUrl = streamUrl
+                            streamUrl = streamUrl,
+                            categoryId = item.optCategoryId(categoryId)
                         )
                     )
                 }
                 Result.success(channels)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -305,8 +394,8 @@ class XtreamCodesService(
         val server = normalizeServerUrl(credentials.serverUrl)
         val user = credentials.username.trim()
         val pass = credentials.password
-        val catParam = if (categoryId != null && categoryId != "All") "&category_id=$categoryId" else ""
-        val url = "$server/player_api.php?username=$user&password=$pass&action=get_vod_streams$catParam"
+        val extra = if (categoryId != null && categoryId != "All") mapOf("category_id" to categoryId) else emptyMap()
+        val url = playerApiUrl(server, user, pass, "get_vod_streams", extra)
 
         try {
             val request = Request.Builder().url(url).header("User-Agent", USER_AGENT).build()
@@ -323,13 +412,14 @@ class XtreamCodesService(
                     val item = jsonArray.optJSONObject(i) ?: continue
                     val streamId = item.optInt("stream_id", item.optString("stream_id", "0").toIntOrNull() ?: 0)
                     val name = item.optNonBlankString("name") ?: "Movie $streamId"
-                    val catName = resolveCategoryName(item, categoryMap, "Movies")
-                    val poster = item.optNonBlankString("stream_icon")
-                    val rating = item.optNonBlankString("rating") ?: "8.0"
+                    val catName = resolveCategoryName(item, categoryMap, "Movies", categoryId)
+                    val poster = item.optImageUrl(server, "movie_image", "stream_icon", "cover", "poster")
+                    val rating = item.optNonBlankString("rating")
+                        ?: item.optNonBlankString("rating_5based") ?: ""
                     val ext = item.optNonBlankString("container_extension") ?: "mp4"
 
                     val quality = if (name.contains("4K", ignoreCase = true)) StreamQuality.UHD_4K else StreamQuality.FHD_1080P
-                    val streamUrl = "$server/movie/$user/$pass/$streamId.$ext"
+                    val streamUrl = streamUrl(server, "movie", user, pass, "$streamId.$ext")
 
                     movies.add(
                         VodItem(
@@ -345,12 +435,16 @@ class XtreamCodesService(
                             isFavorite = false,
                             isPublished = true,
                             posterUrl = poster,
-                            streamUrl = streamUrl
+                            streamUrl = streamUrl,
+                            categoryId = item.optCategoryId(categoryId),
+                            backdropUrl = item.optImageUrl(server, "backdrop_path", "backdrop")
                         )
                     )
                 }
                 Result.success(movies)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -368,8 +462,8 @@ class XtreamCodesService(
         val server = normalizeServerUrl(credentials.serverUrl)
         val user = credentials.username.trim()
         val pass = credentials.password
-        val catParam = if (categoryId != null && categoryId != "All") "&category_id=$categoryId" else ""
-        val url = "$server/player_api.php?username=$user&password=$pass&action=get_series$catParam"
+        val extra = if (categoryId != null && categoryId != "All") mapOf("category_id" to categoryId) else emptyMap()
+        val url = playerApiUrl(server, user, pass, "get_series", extra)
 
         try {
             val request = Request.Builder().url(url).header("User-Agent", USER_AGENT).build()
@@ -386,9 +480,10 @@ class XtreamCodesService(
                     val item = jsonArray.optJSONObject(i) ?: continue
                     val seriesId = item.optInt("series_id", item.optString("series_id", "0").toIntOrNull() ?: 0)
                     val name = item.optNonBlankString("name") ?: "Series $seriesId"
-                    val catName = resolveCategoryName(item, categoryMap, "Series")
-                    val cover = item.optNonBlankString("cover")
-                    val rating = item.optNonBlankString("rating") ?: "8.5"
+                    val catName = resolveCategoryName(item, categoryMap, "Series", categoryId)
+                    val cover = item.optImageUrl(server, "cover", "stream_icon", "movie_image")
+                    val rating = item.optNonBlankString("rating")
+                        ?: item.optNonBlankString("rating_5based") ?: ""
                     val plot = item.optNonBlankString("plot") ?: "Complete TV Series Collection."
                     val releaseYear = item.optNonBlankString("releaseDate")?.take(4)?.toIntOrNull()
                         ?: item.optInt("releaseDate", 2024)
@@ -408,12 +503,16 @@ class XtreamCodesService(
                             episodesCount = null,
                             isPublished = true,
                             posterUrl = cover,
-                            streamUrl = null
+                            streamUrl = null,
+                            categoryId = item.optCategoryId(categoryId),
+                            backdropUrl = item.optImageUrl(server, "backdrop_path", "backdrop")
                         )
                     )
                 }
                 Result.success(series)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -431,7 +530,7 @@ class XtreamCodesService(
         val user = credentials.username.trim()
         val pass = credentials.password
         val cleanSeriesId = seriesId.removePrefix("series_").trim()
-        val url = "$server/player_api.php?username=$user&password=$pass&action=get_series_info&series_id=$cleanSeriesId"
+        val url = playerApiUrl(server, user, pass, "get_series_info", mapOf("series_id" to cleanSeriesId))
 
         try {
             val request = Request.Builder().url(url).header("User-Agent", USER_AGENT).build()
@@ -441,19 +540,17 @@ class XtreamCodesService(
                 val json = JSONObject(body)
 
                 val infoObj = json.optJSONObject("info") ?: JSONObject()
-                val name = infoObj.optString("name", "Series $cleanSeriesId")
-                val cover = infoObj.optString("cover", null).takeIf { !it.isNullOrBlank() }
-                val plot = infoObj.optString("plot", "Complete TV Series collection.")
-                val cast = infoObj.optString("cast", "")
-                val director = infoObj.optString("director", "")
-                val genre = infoObj.optString("genre", "Series")
-                val rating = infoObj.optString("rating", "8.5")
-                val releaseDate = infoObj.optString("releaseDate", "2024")
+                val name = infoObj.optNonBlankString("name") ?: "Series $cleanSeriesId"
+                val cover = infoObj.optImageUrl(server, "cover", "movie_image", "stream_icon")
+                val plot = infoObj.optNonBlankString("plot") ?: "Complete TV Series collection."
+                val cast = infoObj.optNonBlankString("cast") ?: ""
+                val director = infoObj.optNonBlankString("director") ?: ""
+                val genre = infoObj.optNonBlankString("genre") ?: "Series"
+                val rating = infoObj.optNonBlankString("rating")
+                    ?: infoObj.optNonBlankString("rating_5based") ?: ""
+                val releaseDate = infoObj.optNonBlankString("releaseDate") ?: ""
 
-                val backdropArray = infoObj.optJSONArray("backdrop_path")
-                val backdropUrl = if (backdropArray != null && backdropArray.length() > 0) {
-                    backdropArray.optString(0, null).takeIf { !it.isNullOrBlank() }
-                } else null
+                val backdropUrl = infoObj.optImageUrl(server, "backdrop_path", "backdrop")
 
                 // Parse Episodes by Season
                 val episodesBySeason = mutableMapOf<Int, MutableList<SeriesEpisode>>()
@@ -476,9 +573,10 @@ class XtreamCodesService(
                                 val epInfo = epItem.optJSONObject("info")
                                 val durationSecs = epInfo?.optInt("duration_secs", 0) ?: 0
                                 val epPlot = epInfo?.optString("plot", "") ?: ""
-                                val epRating = epInfo?.optString("rating", rating)
+                                val epRating = epInfo?.optNonBlankString("rating") ?: rating
+                                val epPoster = epInfo?.optImageUrl(server, "movie_image", "cover", "stream_icon")
 
-                                val streamUrl = "$server/series/$user/$pass/$epId.$containerExt"
+                                val streamUrl = streamUrl(server, "series", user, pass, "$epId.$containerExt")
 
                                 list.add(
                                     SeriesEpisode(
@@ -492,7 +590,8 @@ class XtreamCodesService(
                                         isPublished = true,
                                         streamUrl = streamUrl,
                                         containerExtension = containerExt,
-                                        rating = epRating
+                                        rating = epRating,
+                                        posterUrl = epPoster
                                     )
                                 )
                             }
@@ -513,8 +612,9 @@ class XtreamCodesService(
                             val epInfo = epItem.optJSONObject("info")
                             val durationSecs = epInfo?.optInt("duration_secs", 0) ?: 0
                             val epPlot = epInfo?.optString("plot", "") ?: ""
+                            val epPoster = epInfo?.optImageUrl(server, "movie_image", "cover", "stream_icon")
 
-                            val streamUrl = "$server/series/$user/$pass/$epId.$containerExt"
+                            val streamUrl = streamUrl(server, "series", user, pass, "$epId.$containerExt")
                             val list = episodesBySeason.getOrPut(sNum) { mutableListOf() }
                             list.add(
                                 SeriesEpisode(
@@ -527,7 +627,8 @@ class XtreamCodesService(
                                     description = epPlot,
                                     isPublished = true,
                                     streamUrl = streamUrl,
-                                    containerExtension = containerExt
+                                    containerExtension = containerExt,
+                                    posterUrl = epPoster
                                 )
                             )
                         }
@@ -543,7 +644,7 @@ class XtreamCodesService(
                         val sNum = sItem.optInt("season_number", sItem.optString("season_number", "1").toIntOrNull() ?: (i + 1))
                         val sName = sItem.optString("name", "Saison $sNum")
                         val sEpisodesCount = sItem.optInt("episode_count", episodesBySeason[sNum]?.size ?: 0)
-                        val sCover = sItem.optString("cover", null).takeIf { !it.isNullOrBlank() }
+                        val sCover = sItem.optImageUrl(server, "cover", "movie_image", "stream_icon") ?: cover
                         val sAirYear = sItem.optString("air_date", "2024").take(4).toIntOrNull() ?: 2024
 
                         parsedSeasons.add(
@@ -606,6 +707,8 @@ class XtreamCodesService(
 
                 Result.success(details)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }

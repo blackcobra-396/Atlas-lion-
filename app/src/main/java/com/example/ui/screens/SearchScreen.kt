@@ -2,11 +2,15 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
@@ -14,8 +18,14 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.model.*
@@ -47,6 +57,14 @@ fun SearchScreen(
         else movies
     }
 
+    // Focus initial D-pad : première pastille de filtre, jamais le champ
+    // (pas d'ouverture clavier subie à l'arrivée sur l'écran).
+    val firstFilterFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        runCatching { firstFilterFocusRequester.requestFocus() }
+    }
+    val focusManager = LocalFocusManager.current
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -54,11 +72,12 @@ fun SearchScreen(
             .padding(16.dp)
             .testTag("search_screen")
     ) {
-        // Search Input Field
+        // Search Input Field : focusable seulement volontairement (gate)
+        AtlasSearchFieldGate(modifier = Modifier.fillMaxWidth()) { fieldModifier ->
         OutlinedTextField(
             value = searchQuery,
             onValueChange = onQueryChange,
-            modifier = Modifier
+            modifier = fieldModifier
                 .fillMaxWidth()
                 .testTag("search_input_field"),
             placeholder = { Text("Search channels, movies, sports events...", color = AtlasTextMuted, fontSize = 13.5.sp) },
@@ -67,7 +86,10 @@ fun SearchScreen(
             },
             trailingIcon = {
                 if (searchQuery.isNotEmpty()) {
-                    IconButton(onClick = { onQueryChange("") }) {
+                    IconButton(
+                        onClick = { onQueryChange("") },
+                        modifier = Modifier.focusProperties { canFocus = false }
+                    ) {
                         Icon(Icons.Default.Close, contentDescription = "Clear", tint = AtlasTextSecondary)
                     }
                 }
@@ -81,8 +103,13 @@ fun SearchScreen(
                 unfocusedContainerColor = AtlasSurface
             ),
             shape = RoundedCornerShape(14.dp),
-            singleLine = true
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(
+                onSearch = { focusManager.moveFocus(FocusDirection.Down) }
+            )
         )
+        }
 
         Spacer(modifier = Modifier.height(10.dp))
 
@@ -91,8 +118,9 @@ fun SearchScreen(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(filters) { filter ->
+            itemsIndexed(filters, key = { _, filter -> filter }) { index, filter ->
                 val isSelected = filter == selectedFilter
+                val filterInteraction = remember { MutableInteractionSource() }
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = if (isSelected) AtlasGold else AtlasCardSurface,
@@ -101,7 +129,14 @@ fun SearchScreen(
                         if (isSelected) AtlasGoldLight else AtlasSurfaceBorder
                     ),
                     modifier = Modifier
-                        .clickable { selectedFilter = filter }
+                        .then(
+                            if (index == 0) Modifier.focusRequester(firstFilterFocusRequester)
+                            else Modifier
+                        )
+                        .atlasFocusRing(filterInteraction, RoundedCornerShape(14.dp))
+                        .clickable(interactionSource = filterInteraction, indication = null) {
+                            selectedFilter = filter
+                        }
                         .height(32.dp)
                 ) {
                     Box(
@@ -137,13 +172,17 @@ fun SearchScreen(
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(suggestions) { tag ->
+                    items(suggestions, key = { it }) { tag ->
+                        val tagInteraction = remember { MutableInteractionSource() }
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = AtlasSurface,
                             border = androidx.compose.foundation.BorderStroke(0.6.dp, AtlasSurfaceBorder),
                             modifier = Modifier
-                                .clickable { onQueryChange(tag) }
+                                .atlasFocusRing(tagInteraction, RoundedCornerShape(12.dp))
+                                .clickable(interactionSource = tagInteraction, indication = null) {
+                                    onQueryChange(tag)
+                                }
                                 .height(32.dp)
                         ) {
                             Row(
@@ -188,10 +227,13 @@ fun SearchScreen(
                 contentPadding = PaddingValues(bottom = 100.dp)
             ) {
                 if (showChannels && channels.isNotEmpty()) {
-                    item {
+                    item(key = "search_channels_header") {
                         SectionHeader(title = "Live Channels", subtitle = "${channels.size} matches")
                     }
-                    items(channels) { channel ->
+                    itemsIndexed(
+                        channels,
+                        key = { index, channel -> "channel-${channel.id}-$index" }
+                    ) { _, channel ->
                         ChannelCard(
                             channel = channel,
                             isPlaying = activeChannel?.id == channel.id,
@@ -201,12 +243,15 @@ fun SearchScreen(
                     }
                 }
 
-                if (showMovies && filteredMovies.isNotEmpty()) {
-                    item {
+                if ((showMovies || showSeries) && filteredMovies.isNotEmpty()) {
+                    item(key = "search_movies_header") {
                         Spacer(modifier = Modifier.height(8.dp))
                         SectionHeader(title = "Movies & Series", subtitle = "${filteredMovies.size} matches")
                     }
-                    items(filteredMovies) { movie ->
+                    itemsIndexed(
+                        filteredMovies,
+                        key = { index, movie -> "vod-${movie.id}-$index" }
+                    ) { _, movie ->
                         MoviePosterCard(
                             item = movie,
                             onSelect = { /* detail */ },

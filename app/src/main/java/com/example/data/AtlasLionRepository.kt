@@ -1,41 +1,65 @@
 package com.example.data
 
 import com.example.model.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.*
+import java.util.concurrent.ConcurrentHashMap
 
+/**
+ * Atlas Lion is a player for the user's own Xtream Codes list: there is no
+ * bundled/demo catalog, no hardcoded administrator account and no demo
+ * subscription. Every list starts empty and is only populated from the
+ * server the user signs in to.
+ *
+ * Catalog loading is progressive: categories are fetched and published first,
+ * then content is loaded category by category (`category_id`) with limited
+ * parallelism, merged/deduplicated off the main thread and published as it
+ * arrives on first load. A dated in-memory cache (per account + type +
+ * category) avoids re-downloading fresh data; a manual refresh bypasses it.
+ */
 class AtlasLionRepository(
     val xtreamService: XtreamCodesService = XtreamCodesService()
 ) {
 
+    companion object {
+        /** How long fetched categories are reused before hitting the server again. */
+        const val CATEGORY_CACHE_TTL_MS: Long = 30 * 60 * 1000L
+
+        /** How long fetched per-category content is reused before hitting the server again. */
+        const val CONTENT_CACHE_TTL_MS: Long = 30 * 60 * 1000L
+
+        /** Upper bound on simultaneous per-category requests against the user's panel. */
+        const val MAX_PARALLEL_CATEGORY_REQUESTS: Int = 4
+
+        /** Stable key used in [loadingCategoryKeys]/[loadedCategoryKeys], e.g. `LIVE_TV:10`. */
+        fun categoryKey(mediaType: MediaType, categoryId: String): String = "${mediaType.name}:$categoryId"
+    }
+
     // Backend configuration status
     val isFirebaseConfigured: Boolean = false // True once google-services.json & backend project is linked
 
+    // There is no demo mode anymore: no seeded catalog or accounts.
+    val isDemoMode: Boolean = false
+
     // ==========================================
-    // AUTHENTICATED SESSIONS
+    // AUTHENTICATED SESSIONS (empty until Xtream login)
     // ==========================================
-    private val _currentSubscriber = MutableStateFlow<UserProfile?>(
-        UserProfile(
-            id = "sub_atlas_001",
-            username = "AtlasSubscriber",
-            displayName = "Atlas Subscriber",
-            email = "subscriber@atlaslion.tv",
-            role = UserRole.SUBSCRIBER,
-            status = AccountStatus.ACTIVE,
-            activeSubscriptionId = "sub_plan_vip_12m",
-            subscriptionTier = "VIP Ultra 4K (12-Month)",
-            expiryDate = "2027-12-31",
-            activeDevices = 2,
-            maxDevices = 4,
-            isAutoRenew = true
-        )
-    )
+    private val _currentSubscriber = MutableStateFlow<UserProfile?>(null)
     val currentSubscriber: StateFlow<UserProfile?> = _currentSubscriber.asStateFlow()
 
     // Xtream Codes Real Service & Credentials State
@@ -50,26 +74,8 @@ class AtlasLionRepository(
     private val _isXtreamAuthenticated = MutableStateFlow<Boolean>(false)
     val isXtreamAuthenticated: StateFlow<Boolean> = _isXtreamAuthenticated.asStateFlow()
 
-    // Environment and Demonstration isolation flag
-    val isDemoMode: Boolean = true // Isolated local development / test mode
-
-    // Secure administrative credentials store in demonstration mode
-    private val _adminAccounts = mapOf(
-        "admin@atlaslion.tv" to Pair(
-            AdminUser("adm_super_01", "admin@atlaslion.tv", "Atlas Super Administrator", AdminRole.SUPER_ADMIN, AccountStatus.ACTIVE),
-            "AtlasAdmin#2026!"
-        ),
-        "clients@atlaslion.tv" to Pair(
-            AdminUser("adm_client_01", "clients@atlaslion.tv", "Client & Billing Manager", AdminRole.CLIENT_MANAGER, AccountStatus.ACTIVE),
-            "AtlasClient#2026!"
-        ),
-        "suspended_admin@atlaslion.tv" to Pair(
-            AdminUser("adm_susp_01", "suspended_admin@atlaslion.tv", "Suspended Administrator", AdminRole.ADMINISTRATOR, AccountStatus.SUSPENDED),
-            "Suspended#2026!"
-        )
-    )
-
-    // Admin session initialized to null for security; requires authentication
+    // No administrator account exists locally; admin routes stay locked until
+    // a real backend provides authentication.
     private val _currentAdmin = MutableStateFlow<AdminUser?>(null)
     val currentAdmin: StateFlow<AdminUser?> = _currentAdmin.asStateFlow()
 
@@ -77,240 +83,116 @@ class AtlasLionRepository(
     val currentUser = _currentSubscriber
 
     // ==========================================
-    // 5. SUBSCRIPTION PACKAGES (Commercial Plans)
+    // REGISTRIES (no demo data: populated only by a real backend / Xtream)
     // ==========================================
-    private val _packages = MutableStateFlow<List<PackagePlan>>(
-        listOf(
-            PackagePlan(
-                id = "pkg_1m",
-                name = "1-Month Starter",
-                durationMonths = 1,
-                durationDays = 30,
-                maxDevices = 1,
-                priceUsd = 14.99,
-                allowedCategories = listOf("All"),
-                status = "ACTIVE",
-                isFeatured = false,
-                features = listOf("Full 1080p Live TV", "Standard VOD Library", "1 Device Active", "Community Support")
-            ),
-            PackagePlan(
-                id = "pkg_3m",
-                name = "3-Month Gold",
-                durationMonths = 3,
-                durationDays = 90,
-                maxDevices = 2,
-                priceUsd = 39.99,
-                allowedCategories = listOf("All"),
-                status = "ACTIVE",
-                isFeatured = false,
-                features = listOf("1080p & 4K UHD Feeds", "VOD Cinema Access", "2 Concurrent Screens", "EPG Guide")
-            ),
-            PackagePlan(
-                id = "pkg_6m",
-                name = "6-Month Diamond",
-                durationMonths = 6,
-                durationDays = 180,
-                maxDevices = 3,
-                priceUsd = 69.99,
-                allowedCategories = listOf("All"),
-                status = "ACTIVE",
-                isFeatured = false,
-                features = listOf("All 4K & FHD Channels", "Full VOD & Series Archive", "3 Devices Supported", "Catch-up TV")
-            ),
-            PackagePlan(
-                id = "pkg_12m",
-                name = "12-Month VIP Ultra 4K",
-                durationMonths = 12,
-                durationDays = 365,
-                maxDevices = 4,
-                priceUsd = 119.99,
-                allowedCategories = listOf("All"),
-                status = "ACTIVE",
-                isFeatured = true,
-                features = listOf("Raw 4K UHD Streams", "Full Movies & Series Vault", "4 Concurrent Screens", "VIP Priority Routing")
-            ),
-            PackagePlan(
-                id = "pkg_custom",
-                name = "Custom Operator Plan",
-                durationMonths = 0,
-                durationDays = 60,
-                maxDevices = 5,
-                priceUsd = 49.99,
-                allowedCategories = listOf("All"),
-                status = "ACTIVE",
-                isFeatured = false,
-                features = listOf("Custom Contract Duration", "Configurable Screens", "Dedicated Ingest Gateway")
-            )
-        )
-    )
+    private val _packages = MutableStateFlow<List<PackagePlan>>(emptyList())
     val packages: StateFlow<List<PackagePlan>> = _packages.asStateFlow()
 
-    // ==========================================
-    // 1. SUBSCRIBERS REGISTRY
-    // ==========================================
-    private val _subscribers = MutableStateFlow<List<UserProfile>>(
-        listOf(
-            UserProfile(
-                id = "sub_atlas_001",
-                username = "AtlasSubscriber",
-                displayName = "Atlas Subscriber",
-                email = "subscriber@atlaslion.tv",
-                status = AccountStatus.ACTIVE,
-                subscriptionTier = "VIP Ultra 4K (12-Month)",
-                expiryDate = "2027-12-31",
-                activeDevices = 2,
-                maxDevices = 4
-            ),
-            UserProfile(
-                id = "sub_atlas_002",
-                username = "JohnDoe",
-                displayName = "John Doe",
-                email = "johndoe@example.com",
-                status = AccountStatus.ACTIVE,
-                subscriptionTier = "3-Month Gold",
-                expiryDate = "2026-06-15",
-                activeDevices = 1,
-                maxDevices = 2
-            ),
-            UserProfile(
-                id = "sub_atlas_003",
-                username = "SamiAtlas",
-                displayName = "Sami M.",
-                email = "sami@example.com",
-                status = AccountStatus.SUSPENDED,
-                subscriptionTier = "1-Month Starter",
-                expiryDate = "2025-02-01",
-                activeDevices = 0,
-                maxDevices = 1
-            ),
-            UserProfile(
-                id = "sub_atlas_004",
-                username = "NoraStreaming",
-                displayName = "Nora K.",
-                email = "nora@example.com",
-                status = AccountStatus.EXPIRED,
-                subscriptionTier = "6-Month Diamond",
-                expiryDate = "2024-12-10",
-                activeDevices = 0,
-                maxDevices = 3
-            )
-        )
-    )
+    private val _subscribers = MutableStateFlow<List<UserProfile>>(emptyList())
     val subscribers: StateFlow<List<UserProfile>> = _subscribers.asStateFlow()
 
-    // ==========================================
-    // 6. PROVIDERS (Shielded Technical Gateways)
-    // Upstream credentials are held in private storage only
-    // ==========================================
-    private val _providers = MutableStateFlow<List<Provider>>(
-        listOf(
-            Provider("prov_1", "Primary EU Gateway (Xtream)", ProviderStatusType.ONLINE, ProviderType.XTREAM, 2000, 18, 99.98),
-            Provider("prov_2", "US East CDN Edge", ProviderStatusType.ONLINE, ProviderType.DIRECT, 1500, 32, 99.95),
-            Provider("prov_3", "MENA Regional Hub", ProviderStatusType.ONLINE, ProviderType.M3U, 1200, 24, 99.99),
-            Provider("prov_4", "Backup Fallback Ingest", ProviderStatusType.STANDBY, ProviderType.XTREAM, 500, 45, 100.0)
-        )
-    )
+    private val _providers = MutableStateFlow<List<Provider>>(emptyList())
     val providers: StateFlow<List<Provider>> = _providers.asStateFlow()
 
-    // Protected server-side provider credentials (NEVER sent to subscribers)
-    private val _secureProviderConfigs = listOf(
-        SecureProviderConfig("sec_1", "prov_1", "xtream_prod_user", "••••••••••••8f2a", "https://ingest-eu.internal.atlaslion.tv", true),
-        SecureProviderConfig("sec_2", "prov_2", "cdn_edge_key", "••••••••••••c4e1", "https://cdn-us.internal.atlaslion.tv", true),
-        SecureProviderConfig("sec_3", "prov_3", "mena_m3u_token", "••••••••••••7b99", "https://hub-me.internal.atlaslion.tv", true)
-    )
-
-    // ==========================================
-    // 7. CHANNELS (Live TV Catalog)
-    // ==========================================
-    private val _channels = MutableStateFlow<List<LiveChannel>>(
-        listOf(
-            LiveChannel("ch_1", 1, "ATLAS Sports 1 HD", "Sports", "UEFA Champions League: Final Preview", "Match Analysis & Live Desk", StreamQuality.UHD_4K, isFavorite = true),
-            LiveChannel("ch_2", 2, "ATLAS Sports 2 HD", "Sports", "Premier League Live: Matchday 10", "Post-Match Highlights", StreamQuality.UHD_4K, isFavorite = true),
-            LiveChannel("ch_3", 3, "ATLAS Cinema Premiere", "Movies", "Dune: Part Two (2024)", "Oppenheimer", StreamQuality.UHD_4K, isFavorite = true),
-            LiveChannel("ch_4", 4, "ATLAS Action Cinema", "Movies", "John Wick: Chapter 4", "Mad Max: Fury Road", StreamQuality.FHD_1080P),
-            LiveChannel("ch_5", 5, "ATLAS News 24/7", "News", "Global Headlines & Market Update", "World Economic Briefing", StreamQuality.FHD_1080P),
-            LiveChannel("ch_6", 6, "ATLAS Discovery Wildlife", "Documentary", "Planet Earth III: Deserts", "The Serengeti Odyssey", StreamQuality.UHD_4K),
-            LiveChannel("ch_7", 7, "ATLAS Kids & Family", "Kids", "Lion King Animated Series", "Adventures in Savanna", StreamQuality.HD_720P),
-            LiveChannel("ch_8", 8, "ATLAS Music Gold", "Music", "Acoustic Sessions Live", "Top 50 Global Hits", StreamQuality.FHD_1080P)
-        )
-    )
+    private val _channels = MutableStateFlow<List<LiveChannel>>(emptyList())
     val channels: StateFlow<List<LiveChannel>> = _channels.asStateFlow()
 
-    // ==========================================
-    // 8. VOD ITEMS (Movies & Series Catalog)
-    // ==========================================
-    private val _vodItems = MutableStateFlow<List<VodItem>>(
-        listOf(
-            VodItem("vod_1", "The Atlas Legacy", "Action / Thriller", MediaType.MOVIE, "9.2", 2024, "2h 18m", StreamQuality.UHD_4K, "A fearless operative protects ancient heritage amidst global intrigue.", isFavorite = true),
-            VodItem("vod_2", "Savanna Realm", "Documentary", MediaType.MOVIE, "8.9", 2024, "1h 45m", StreamQuality.UHD_4K, "The untold story of supreme feline predators across the African ridge.", isFavorite = true),
-            VodItem("vod_3", "Midnight Horizon", "Sci-Fi", MediaType.MOVIE, "8.5", 2023, "2h 05m", StreamQuality.UHD_4K, "Deep space exploration team discovers an anomaly at the edge of known physics.", isFavorite = false),
-            VodItem("vod_4", "Apex Dynasty", "Drama / Crime", MediaType.SERIES, "9.4", 2024, "3 Seasons", StreamQuality.UHD_4K, "A high-stakes power struggle between royal dynasties in the Mediterranean.", isFavorite = true, episodesCount = 28),
-            VodItem("vod_5", "Cyber Nexus", "Cyberpunk Thriller", MediaType.SERIES, "8.8", 2024, "2 Seasons", StreamQuality.FHD_1080P, "Underground hackers unravel synthetic consciousness in a neon-lit metropolis.", isFavorite = false, episodesCount = 16),
-            VodItem("vod_6", "Golden Sands", "Adventure", MediaType.MOVIE, "8.1", 2023, "1h 56m", StreamQuality.FHD_1080P, "Treasure hunters race against mercenaries across the unforgiving desert dunes.", isFavorite = false)
-        )
-    )
+    private val _vodItems = MutableStateFlow<List<VodItem>>(emptyList())
     val vodItems: StateFlow<List<VodItem>> = _vodItems.asStateFlow()
 
-    // ==========================================
-    // 15. DEVICES REGISTRY
-    // ==========================================
-    private val _devices = MutableStateFlow<List<DeviceSession>>(
-        listOf(
-            DeviceSession("dev_1", "sub_atlas_001", "hw_android_98a", "Living Room TV (Android TV)", DevicePlatform.ANDROID_TV, "Just now", "192.168.1.100", false, "2025-01-10T14:20:00Z"),
-            DeviceSession("dev_2", "sub_atlas_001", "hw_phone_31b", "Pixel 9 Pro (This Device)", DevicePlatform.ANDROID, "Active Now", "192.168.1.102", false, "2025-01-15T09:12:00Z")
-        )
-    )
+    private val _devices = MutableStateFlow<List<DeviceSession>>(emptyList())
     val devices: StateFlow<List<DeviceSession>> = _devices.asStateFlow()
 
-    // ==========================================
-    // 18. AUDIT LOGS (Immutable Activity Trail)
-    // ==========================================
-    private val _auditLogs = MutableStateFlow<List<AuditLogEntry>>(
-        listOf(
-            AuditLogEntry("log_1", "Just now", "admin@atlaslion.tv", "Stream health check verified for EU Cluster", "SUCCESS", "PROVIDER", "prov_1"),
-            AuditLogEntry("log_2", "12 mins ago", "system", "Automated EPG synchronization completed", "SUCCESS", "SYSTEM", "epg_sync"),
-            AuditLogEntry("log_3", "45 mins ago", "subscriber@atlaslion.tv", "Device session authenticated: Pixel 9 Pro", "SUCCESS", "DEVICE", "dev_2"),
-            AuditLogEntry("log_4", "2 hours ago", "admin@atlaslion.tv", "Updated rate limit rules on Ingest API", "SUCCESS", "SECURITY", "firewall_rules")
-        )
-    )
+    private val _auditLogs = MutableStateFlow<List<AuditLogEntry>>(emptyList())
     val auditLogs: StateFlow<List<AuditLogEntry>> = _auditLogs.asStateFlow()
 
-    // ==========================================
-    // 19. CONNECTION LOGS
-    // ==========================================
-    private val _connectionLogs = MutableStateFlow<List<ConnectionLogEntry>>(
-        listOf(
-            ConnectionLogEntry("conn_1", "sub_atlas_001", "hw_phone_31b", "84.23.10.45", "LOGIN", "2025-01-15T09:12:00Z"),
-            ConnectionLogEntry("conn_2", "sub_atlas_001", "hw_phone_31b", "84.23.10.45", "STREAM_START", "2025-01-15T09:15:22Z")
-        )
-    )
+    private val _connectionLogs = MutableStateFlow<List<ConnectionLogEntry>>(emptyList())
     val connectionLogs: StateFlow<List<ConnectionLogEntry>> = _connectionLogs.asStateFlow()
 
     // ==========================================
+    // XTREAM CATEGORIES & PROGRESSIVE LOADING STATE
+    // Published before any content so the UI can show categories first.
+    // ==========================================
+    private val _liveCategories = MutableStateFlow<List<XtreamCategory>>(emptyList())
+    val liveCategories: StateFlow<List<XtreamCategory>> = _liveCategories.asStateFlow()
+
+    private val _vodCategories = MutableStateFlow<List<XtreamCategory>>(emptyList())
+    val vodCategories: StateFlow<List<XtreamCategory>> = _vodCategories.asStateFlow()
+
+    private val _seriesCategories = MutableStateFlow<List<XtreamCategory>>(emptyList())
+    val seriesCategories: StateFlow<List<XtreamCategory>> = _seriesCategories.asStateFlow()
+
+    private val _isCatalogLoading = MutableStateFlow<Boolean>(false)
+    val isCatalogLoading: StateFlow<Boolean> = _isCatalogLoading.asStateFlow()
+
+    /** Keys (see [categoryKey]) whose content request is currently in flight. */
+    private val _loadingCategoryKeys = MutableStateFlow<Set<String>>(emptySet())
+    val loadingCategoryKeys: StateFlow<Set<String>> = _loadingCategoryKeys.asStateFlow()
+
+    /** Keys (see [categoryKey]) whose content has been loaded at least once this session. */
+    private val _loadedCategoryKeys = MutableStateFlow<Set<String>>(emptySet())
+    val loadedCategoryKeys: StateFlow<Set<String>> = _loadedCategoryKeys.asStateFlow()
+
+    /** Epoch millis of the last successful catalog fetch (network or cache), null if never. */
+    private val _catalogLastUpdatedAtMs = MutableStateFlow<Long?>(null)
+    val catalogLastUpdatedAtMs: StateFlow<Long?> = _catalogLastUpdatedAtMs.asStateFlow()
+
+    // ==========================================
+    // DATED IN-MEMORY CACHE
+    // Keyed by account (server + username, never the password) so switching
+    // accounts can never serve another account's catalog.
+    // ==========================================
+    private data class CachedEntry<T>(val value: T, val fetchedAtMs: Long) {
+        fun isFresh(ttlMs: Long, nowMs: Long = System.currentTimeMillis()): Boolean =
+            nowMs - fetchedAtMs in 0..ttlMs
+    }
+
+    private val categoryCache = ConcurrentHashMap<String, CachedEntry<List<XtreamCategory>>>()
+    private val channelCache = ConcurrentHashMap<String, CachedEntry<List<LiveChannel>>>()
+    private val vodCache = ConcurrentHashMap<String, CachedEntry<List<VodItem>>>()
+
+    /** Serializes full-catalog loads and single-category loads. */
+    private val catalogMutex = Mutex()
+
+    /** Account key the currently published catalog belongs to. */
+    @Volatile
+    private var catalogAccountKey: String? = null
+
+    private fun accountKey(credentials: XtreamCredentials): String =
+        "${xtreamService.normalizeServerUrl(credentials.serverUrl)}|${credentials.username.trim().lowercase()}"
+
+    private fun cacheKey(credentials: XtreamCredentials, mediaType: MediaType, categoryId: String?): String =
+        "${accountKey(credentials)}|${mediaType.name}|${categoryId ?: "all"}"
+
+    /** Drops every cached category/content entry. Published lists are left untouched. */
+    fun clearXtreamCatalogCache() {
+        categoryCache.clear()
+        channelCache.clear()
+        vodCache.clear()
+    }
+
+    // ==========================================
     // AUTHENTICATION OPERATIONS
+    // Local email/password accounts do not exist: the only sign-in is the
+    // user's own Xtream Codes account (see [loginXtream]).
     // ==========================================
 
-    fun loginSubscriber(email: String, password: String):Result<UserProfile> {
-        val subscriber = _subscribers.value.find { it.email.equals(email.trim(), ignoreCase = true) }
-        return when {
-            subscriber == null -> {
-                Result.failure(Exception("Subscriber account not found. Please contact support or verify email."))
-            }
-            subscriber.status == AccountStatus.SUSPENDED -> {
-                Result.failure(Exception("Your account is suspended. Please contact ATLAS LION administrator."))
-            }
-            subscriber.status == AccountStatus.EXPIRED -> {
-                Result.failure(Exception("Your subscription has expired. Please renew your package to continue."))
-            }
-            else -> {
-                _currentSubscriber.value = subscriber
-                logActivity(subscriber.email, "Subscriber login succeeded", "SUCCESS", "USER", subscriber.id)
-                Result.success(subscriber)
-            }
-        }
+    fun loginSubscriber(email: String, password: String): Result<UserProfile> {
+        return Result.failure(
+            IllegalStateException(
+                "Aucun compte local : connectez-vous avec vos identifiants Xtream Codes. " +
+                    "(No local account: sign in with your Xtream Codes credentials.)"
+            )
+        )
     }
 
     fun logoutSubscriber() {
+        if (_isXtreamAuthenticated.value || _xtreamCredentials.value != null) {
+            // The subscriber profile only exists through the Xtream session,
+            // so signing out must also drop the catalog and credentials.
+            logoutXtream()
+            return
+        }
         val user = _currentSubscriber.value
         if (user != null) {
             logActivity(user.email, "Subscriber logged out", "SUCCESS", "USER", user.id)
@@ -337,39 +219,22 @@ class AtlasLionRepository(
     }
 
     fun loginAdmin(email: String, password: String): Result<AdminUser> {
-        val cleanEmail = email.trim().lowercase()
-        val cleanPass = password.trim()
-
-        if (cleanEmail.isBlank() || cleanPass.isBlank()) {
-            return Result.failure(IllegalArgumentException("Email and password are required."))
-        }
-
-        // Live production mode requires Firebase Auth or secure backend token
-        if (!isDemoMode && !isFirebaseConfigured) {
-            return Result.failure(SecurityException("PRODUCTION_ERROR: Production Firebase Auth is not configured. Connect Firebase project or enable DEMO mode."))
-        }
-
-        // Isolated Development / Demo Mode Verification
-        val accountPair = _adminAccounts[cleanEmail]
-            ?: return Result.failure(SecurityException("ACCESS_DENIED: Unrecognized administrator account. Contact Super Administrator."))
-
-        val (adminRecord, storedPassword) = accountPair
-        if (storedPassword != cleanPass) {
-            logActivity(cleanEmail, "Failed admin login: invalid password", "FAILED", "SECURITY", cleanEmail)
-            return Result.failure(SecurityException("ACCESS_DENIED: Invalid administrator credentials."))
-        }
-
-        if (adminRecord.status != AccountStatus.ACTIVE) {
-            logActivity(cleanEmail, "Blocked admin login: account is suspended", "BLOCKED", "SECURITY", adminRecord.id)
-            return Result.failure(SecurityException("FORBIDDEN: Administrator account is suspended."))
-        }
-
-        _currentAdmin.value = adminRecord
-        logActivity(adminRecord.email, "Admin authenticated to Control Console [Role: ${adminRecord.role}]", "SUCCESS", "ADMIN", adminRecord.id)
-        return Result.success(adminRecord)
+        // No hardcoded/demo administrator credentials and no admin backend yet:
+        // this always fails until a real backend provides authentication.
+        logActivity(email.trim().lowercase(), "Admin login rejected: no admin backend configured", "BLOCKED", "SECURITY", "admin_login")
+        return Result.failure(
+            SecurityException(
+                "Console administrateur non configurée : aucun compte administrateur local. " +
+                    "Utilisez la connexion Xtream Codes."
+            )
+        )
     }
 
-    // Explicit helper for testing and development session setup
+    /**
+     * Test seam kept for unit tests of the RBAC gates. It is in-process only
+     * (nothing remote can call it), but it should move to the test source set
+     * or be removed once a real admin backend exists.
+     */
     fun setAuthenticatedAdminForTesting(adminUser: AdminUser?) {
         _currentAdmin.value = adminUser
     }
@@ -384,7 +249,9 @@ class AtlasLionRepository(
 
     // ==========================================
     // SUBSCRIBER MANAGEMENT (Protected Administrative Operations)
-    // All operations strictly assert admin caller authorization
+    // All operations strictly assert admin caller authorization. With no
+    // admin backend and no seeded packages/subscribers, these currently
+    // fail closed instead of operating on demo data.
     // ==========================================
 
     fun createSubscriber(email: String, displayName: String, packageId: String): Result<UserProfile> {
@@ -402,7 +269,8 @@ class AtlasLionRepository(
             return Result.failure(IllegalStateException("A subscriber with this email already exists."))
         }
 
-        val pkg = _packages.value.find { it.id == packageId } ?: _packages.value.first()
+        val pkg = _packages.value.find { it.id == packageId }
+            ?: return Result.failure(NoSuchElementException("Package not found: no subscription packages are configured."))
         val expiry = calculateExpiryDate(pkg.durationDays)
 
         val newSubscriber = UserProfile(
@@ -527,15 +395,13 @@ class AtlasLionRepository(
     }
 
     fun sendPasswordReset(email: String): Result<String> {
-        // Securely triggers standard password reset without revealing password
-        logActivity(
-            "auth_service",
-            "Dispatched secure password reset link to $email",
-            "SUCCESS",
-            "SECURITY",
-            email
+        // Atlas Lion holds no local passwords: account recovery belongs to the
+        // user's Xtream provider/reseller, so never fake a dispatched reset.
+        return Result.failure(
+            IllegalStateException(
+                "La récupération de mot de passe est gérée par votre fournisseur Xtream Codes."
+            )
         )
-        return Result.success("Password reset instructions dispatched to $email")
     }
 
     // ==========================================
@@ -555,9 +421,10 @@ class AtlasLionRepository(
     }
 
     private fun logActivity(user: String, action: String, status: String, resourceType: String, resourceId: String) {
+        val now = System.currentTimeMillis()
         val entry = AuditLogEntry(
-            id = "log_${System.currentTimeMillis()}",
-            timestamp = "Just now",
+            id = "log_$now",
+            timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(now)),
             user = user,
             action = action,
             status = status,
@@ -607,24 +474,11 @@ class AtlasLionRepository(
                 accountInfo.status
             )
 
-            // Update subscriber session with live Xtream account meta
-            _currentSubscriber.value = UserProfile(
-                id = "xtream_${credentials.username}",
-                username = credentials.username,
-                displayName = credentials.username,
-                email = "${credentials.username}@${xtreamService.normalizeServerUrl(credentials.serverUrl).substringAfter("://")}",
-                role = UserRole.SUBSCRIBER,
-                status = if (accountInfo.status.equals("Active", ignoreCase = true)) AccountStatus.ACTIVE else AccountStatus.SUSPENDED,
-                activeSubscriptionId = "xtream_sub",
-                subscriptionTier = "Xtream Live + VOD (${accountInfo.maxConnections} Max Screen)",
-                expiryDate = accountInfo.expDateFormatted,
-                activeDevices = accountInfo.activeConnections,
-                maxDevices = accountInfo.maxConnections,
-                isAutoRenew = false
-            )
+            _currentSubscriber.value = xtreamSubscriberProfile(credentials, accountInfo)
 
-            // Load real live and VOD catalog from Xtream server
-            loadXtreamContent(credentials)
+            // Load the user's catalog progressively (categories first).
+            // Fresh cache entries are reused; use refreshXtreamCatalog() to force.
+            loadXtreamContent(credentials, forceRefresh = false)
             logActivity(credentials.username, "Xtream Codes subscriber authenticated successfully", "SUCCESS", "XTREAM", credentials.username)
         } else {
             val err = authResult.exceptionOrNull()?.message ?: "Unknown error"
@@ -633,63 +487,412 @@ class AtlasLionRepository(
         return authResult
     }
 
-    suspend fun loadXtreamContent(credentials: XtreamCredentials): Result<Unit> = coroutineScope {
-        val liveCatsDeferred = async { xtreamService.getLiveCategories(credentials) }
-        val vodCatsDeferred = async { xtreamService.getVodCategories(credentials) }
-        val seriesCatsDeferred = async { xtreamService.getSeriesCategories(credentials) }
+    private fun xtreamSubscriberProfile(credentials: XtreamCredentials, accountInfo: XtreamAccountInfo): UserProfile =
+        UserProfile(
+            id = "xtream_${credentials.username}",
+            username = credentials.username,
+            displayName = credentials.username,
+            email = "${credentials.username}@${xtreamService.normalizeServerUrl(credentials.serverUrl).substringAfter("://")}",
+            role = UserRole.SUBSCRIBER,
+            status = if (accountInfo.status.equals("Active", ignoreCase = true)) AccountStatus.ACTIVE else AccountStatus.SUSPENDED,
+            activeSubscriptionId = "xtream_sub",
+            subscriptionTier = "Xtream Live + VOD (${accountInfo.maxConnections} Max Screen)",
+            expiryDate = accountInfo.expDateFormatted,
+            activeDevices = accountInfo.activeConnections,
+            maxDevices = accountInfo.maxConnections,
+            isAutoRenew = false
+        )
 
-        val liveCategoryMap = liveCatsDeferred.await().getOrNull()
-            ?.associate { it.categoryId to it.categoryName } ?: emptyMap()
-        val vodCategoryMap = vodCatsDeferred.await().getOrNull()
-            ?.associate { it.categoryId to it.categoryName } ?: emptyMap()
-        val seriesCategoryMap = seriesCatsDeferred.await().getOrNull()
-            ?.associate { it.categoryId to it.categoryName } ?: emptyMap()
+    /**
+     * Progressive catalog load:
+     * 1. categories for live/movies/series are fetched and published first;
+     * 2. content is then loaded per category via `category_id`
+     *    (live, then movies, then series; limited parallelism), merged and
+     *    deduplicated on [Dispatchers.Default];
+     * 3. on first load each finished category is published immediately; on
+     *    refresh the previous catalog stays visible until the new one is
+     *    complete for that media type (atomic swap, no stale mixing);
+     * 4. if a panel returns no categories, falls back to the unfiltered
+     *    `get_*_streams` call; if a single category fails during refresh,
+     *    its previous items are retained.
+     *
+     * [forceRefresh] bypasses the dated cache (manual refresh button).
+     */
+    suspend fun loadXtreamContent(
+        credentials: XtreamCredentials,
+        forceRefresh: Boolean = false
+    ): Result<Unit> = catalogMutex.withLock {
+        if (credentials.serverUrl.isBlank() || credentials.username.isBlank() || credentials.password.isBlank()) {
+            return Result.failure(IllegalArgumentException("Identifiants Xtream incomplets"))
+        }
 
-        val liveDeferred = async { xtreamService.getLiveStreams(credentials, categoryMap = liveCategoryMap) }
-        val vodDeferred = async { xtreamService.getVodStreams(credentials, categoryMap = vodCategoryMap) }
-        val seriesDeferred = async { xtreamService.getSeriesStreams(credentials, categoryMap = seriesCategoryMap) }
+        val key = accountKey(credentials)
+        val sameAccount = catalogAccountKey == key
+        if (!sameAccount) {
+            // Never mix two accounts' catalogs (or favorites) together.
+            _channels.value = emptyList()
+            _vodItems.value = emptyList()
+            _liveCategories.value = emptyList()
+            _vodCategories.value = emptyList()
+            _seriesCategories.value = emptyList()
+            _loadedCategoryKeys.value = emptySet()
+            catalogAccountKey = key
+        }
 
-        val liveRes = liveDeferred.await()
-        val vodRes = vodDeferred.await()
-        val seriesRes = seriesDeferred.await()
-
-        val favoriteChannelIds = _channels.value.filter { it.isFavorite }.map { it.id }.toSet()
+        val oldChannels = _channels.value
+        val oldMovies = _vodItems.value.filter { it.type == MediaType.MOVIE }
+        val oldSeries = _vodItems.value.filter { it.type == MediaType.SERIES }
+        val favoriteChannelIds = oldChannels.filter { it.isFavorite }.map { it.id }.toSet()
         val favoriteVodIds = _vodItems.value.filter { it.isFavorite }.map { it.id }.toSet()
 
-        if (liveRes.isSuccess) {
-            val liveList = liveRes.getOrNull()
-            if (!liveList.isNullOrEmpty()) {
-                _channels.value = liveList.map { channel ->
-                    if (channel.id in favoriteChannelIds) channel.copy(isFavorite = true) else channel
+        _isCatalogLoading.value = true
+        try {
+            // 1) Categories first, published as soon as each type answers.
+            val (liveCategories, vodCategories, seriesCategories) = coroutineScope {
+                val liveDeferred = async {
+                    fetchCategories(credentials, MediaType.LIVE_TV, forceRefresh).also { result ->
+                        result.getOrNull()?.let { _liveCategories.value = it }
+                    }
+                }
+                val vodDeferred = async {
+                    fetchCategories(credentials, MediaType.MOVIE, forceRefresh).also { result ->
+                        result.getOrNull()?.let { _vodCategories.value = it }
+                    }
+                }
+                val seriesDeferred = async {
+                    fetchCategories(credentials, MediaType.SERIES, forceRefresh).also { result ->
+                        result.getOrNull()?.let { _seriesCategories.value = it }
+                    }
+                }
+                Triple(
+                    liveDeferred.await().getOrNull() ?: _liveCategories.value,
+                    vodDeferred.await().getOrNull() ?: _vodCategories.value,
+                    seriesDeferred.await().getOrNull() ?: _seriesCategories.value
+                )
+            }
+            val liveCategoryMap = liveCategories.associate { it.categoryId to it.categoryName }
+            val vodCategoryMap = vodCategories.associate { it.categoryId to it.categoryName }
+            val seriesCategoryMap = seriesCategories.associate { it.categoryId to it.categoryName }
+
+            // 2) Content per category, live first.
+            val liveResult = loadContentProgressively(
+                mediaType = MediaType.LIVE_TV,
+                categories = liveCategories,
+                oldItems = oldChannels,
+                fetchByCategory = { category ->
+                    fetchLiveContent(credentials, category.categoryId, liveCategoryMap, forceRefresh)
+                },
+                fetchAll = { fetchLiveContent(credentials, null, liveCategoryMap, forceRefresh) },
+                idOf = { it.id },
+                categoryIdOf = { it.categoryId },
+                categoryNameOf = { it.category },
+                publish = { items ->
+                    _channels.value = items.map {
+                        if (it.id in favoriteChannelIds && !it.isFavorite) it.copy(isFavorite = true) else it
+                    }
+                }
+            )
+
+            var currentMovies: List<VodItem> = oldMovies
+            var currentSeries: List<VodItem> = oldSeries
+            fun publishVod() {
+                _vodItems.value = (currentMovies + currentSeries).map {
+                    if (it.id in favoriteVodIds && !it.isFavorite) it.copy(isFavorite = true) else it
+                }
+            }
+
+            val movieResult = loadContentProgressively(
+                mediaType = MediaType.MOVIE,
+                categories = vodCategories,
+                oldItems = oldMovies,
+                fetchByCategory = { category ->
+                    fetchVodContent(credentials, MediaType.MOVIE, category.categoryId, vodCategoryMap, forceRefresh)
+                },
+                fetchAll = { fetchVodContent(credentials, MediaType.MOVIE, null, vodCategoryMap, forceRefresh) },
+                idOf = { it.id },
+                categoryIdOf = { it.categoryId },
+                categoryNameOf = { it.category },
+                publish = { items -> currentMovies = items; publishVod() }
+            )
+
+            val seriesResult = loadContentProgressively(
+                mediaType = MediaType.SERIES,
+                categories = seriesCategories,
+                oldItems = oldSeries,
+                fetchByCategory = { category ->
+                    fetchVodContent(credentials, MediaType.SERIES, category.categoryId, seriesCategoryMap, forceRefresh)
+                },
+                fetchAll = { fetchVodContent(credentials, MediaType.SERIES, null, seriesCategoryMap, forceRefresh) },
+                idOf = { it.id },
+                categoryIdOf = { it.categoryId },
+                categoryNameOf = { it.category },
+                publish = { items -> currentSeries = items; publishVod() }
+            )
+
+            val anySuccess = liveResult.isSuccess || movieResult.isSuccess || seriesResult.isSuccess
+            if (anySuccess) {
+                _catalogLastUpdatedAtMs.value = System.currentTimeMillis()
+                Result.success(Unit)
+            } else {
+                val firstError = liveResult.exceptionOrNull()
+                    ?: movieResult.exceptionOrNull()
+                    ?: seriesResult.exceptionOrNull()
+                    ?: IOException("Impossible de charger le catalogue Xtream")
+                Result.failure(firstError)
+            }
+        } finally {
+            _isCatalogLoading.value = false
+            _loadingCategoryKeys.value = emptySet()
+        }
+    }
+
+    /**
+     * Loads (or reloads) a single category on demand and merges it into the
+     * published catalog, replacing that category's previous items.
+     * Returns the number of items in the category. Fresh cache entries and
+     * already-loaded categories short-circuit unless [forceRefresh] is set.
+     */
+    suspend fun loadXtreamCategoryContent(
+        mediaType: MediaType,
+        categoryId: String,
+        forceRefresh: Boolean = false
+    ): Result<Int> = catalogMutex.withLock {
+        val credentials = _xtreamCredentials.value ?: xtreamPreferencesManager?.getSavedCredentials()
+            ?: return Result.failure(IllegalStateException("Aucun compte Xtream connecté"))
+        if (categoryId.isBlank() || categoryId == "All") {
+            return Result.failure(IllegalArgumentException("category_id manquant"))
+        }
+
+        val key = categoryKey(mediaType, categoryId)
+        if (!forceRefresh && key in _loadedCategoryKeys.value && isContentCacheFresh(credentials, mediaType, categoryId)) {
+            val existingCount = when (mediaType) {
+                MediaType.LIVE_TV -> _channels.value.count { it.categoryId == categoryId }
+                else -> _vodItems.value.count { it.type == mediaType && it.categoryId == categoryId }
+            }
+            return Result.success(existingCount)
+        }
+
+        // Categories first if we do not know them yet (needed for names).
+        val categories = categoriesFor(mediaType).ifEmpty {
+            fetchCategories(credentials, mediaType, forceRefresh = false)
+                .getOrNull()
+                ?.also { publishCategories(mediaType, it) }
+                ?: emptyList()
+        }
+        val categoryName = categories.firstOrNull { it.categoryId == categoryId }?.categoryName
+        val categoryMap = categories.associate { it.categoryId to it.categoryName }
+
+        _loadingCategoryKeys.update { it + key }
+        try {
+            when (mediaType) {
+                MediaType.LIVE_TV -> {
+                    val result = fetchLiveContent(credentials, categoryId, categoryMap, forceRefresh)
+                    val items = result.getOrElse { return Result.failure(it) }
+                    withContext(Dispatchers.Default) {
+                        val favoriteIds = _channels.value.filter { it.isFavorite }.map { it.id }.toSet()
+                        val retained = _channels.value.filterNot {
+                            it.categoryId == categoryId ||
+                                (it.categoryId == null && categoryName != null && it.category.equals(categoryName, ignoreCase = true))
+                        }
+                        _channels.value = (retained + items).distinctBy { it.id }.map {
+                            if (it.id in favoriteIds && !it.isFavorite) it.copy(isFavorite = true) else it
+                        }
+                    }
+                    _loadedCategoryKeys.update { it + key }
+                    _catalogLastUpdatedAtMs.value = System.currentTimeMillis()
+                    Result.success(items.size)
+                }
+                MediaType.MOVIE, MediaType.SERIES -> {
+                    val result = fetchVodContent(credentials, mediaType, categoryId, categoryMap, forceRefresh)
+                    val items = result.getOrElse { return Result.failure(it) }
+                    withContext(Dispatchers.Default) {
+                        val favoriteIds = _vodItems.value.filter { it.isFavorite }.map { it.id }.toSet()
+                        val retained = _vodItems.value.filterNot {
+                            it.type == mediaType && (
+                                it.categoryId == categoryId ||
+                                    (it.categoryId == null && categoryName != null && it.category.equals(categoryName, ignoreCase = true))
+                                )
+                        }
+                        _vodItems.value = (retained + items).distinctBy { it.id }.map {
+                            if (it.id in favoriteIds && !it.isFavorite) it.copy(isFavorite = true) else it
+                        }
+                    }
+                    _loadedCategoryKeys.update { it + key }
+                    _catalogLastUpdatedAtMs.value = System.currentTimeMillis()
+                    Result.success(items.size)
+                }
+            }
+        } finally {
+            _loadingCategoryKeys.update { it - key }
+        }
+    }
+
+    private fun categoriesFor(mediaType: MediaType): List<XtreamCategory> = when (mediaType) {
+        MediaType.LIVE_TV -> _liveCategories.value
+        MediaType.MOVIE -> _vodCategories.value
+        MediaType.SERIES -> _seriesCategories.value
+    }
+
+    private fun publishCategories(mediaType: MediaType, categories: List<XtreamCategory>) {
+        when (mediaType) {
+            MediaType.LIVE_TV -> _liveCategories.value = categories
+            MediaType.MOVIE -> _vodCategories.value = categories
+            MediaType.SERIES -> _seriesCategories.value = categories
+        }
+    }
+
+    private fun isContentCacheFresh(
+        credentials: XtreamCredentials,
+        mediaType: MediaType,
+        categoryId: String
+    ): Boolean {
+        val key = cacheKey(credentials, mediaType, categoryId)
+        return when (mediaType) {
+            MediaType.LIVE_TV -> channelCache[key]?.isFresh(CONTENT_CACHE_TTL_MS) == true
+            else -> vodCache[key]?.isFresh(CONTENT_CACHE_TTL_MS) == true
+        }
+    }
+
+    private suspend fun fetchCategories(
+        credentials: XtreamCredentials,
+        mediaType: MediaType,
+        forceRefresh: Boolean
+    ): Result<List<XtreamCategory>> {
+        val key = cacheKey(credentials, mediaType, null)
+        if (!forceRefresh) {
+            categoryCache[key]?.takeIf { it.isFresh(CATEGORY_CACHE_TTL_MS) }?.let {
+                return Result.success(it.value)
+            }
+        }
+        val result = when (mediaType) {
+            MediaType.LIVE_TV -> xtreamService.getLiveCategories(credentials)
+            MediaType.MOVIE -> xtreamService.getVodCategories(credentials)
+            MediaType.SERIES -> xtreamService.getSeriesCategories(credentials)
+        }
+        result.getOrNull()?.let { categories ->
+            categoryCache[key] = CachedEntry(categories, System.currentTimeMillis())
+        }
+        return result
+    }
+
+    private suspend fun fetchLiveContent(
+        credentials: XtreamCredentials,
+        categoryId: String?,
+        categoryMap: Map<String, String>,
+        forceRefresh: Boolean
+    ): Result<List<LiveChannel>> {
+        val key = cacheKey(credentials, MediaType.LIVE_TV, categoryId)
+        if (!forceRefresh) {
+            channelCache[key]?.takeIf { it.isFresh(CONTENT_CACHE_TTL_MS) }?.let {
+                return Result.success(it.value)
+            }
+        }
+        val result = xtreamService.getLiveStreams(credentials, categoryId, categoryMap)
+        result.getOrNull()?.let { items ->
+            channelCache[key] = CachedEntry(items, System.currentTimeMillis())
+        }
+        return result
+    }
+
+    private suspend fun fetchVodContent(
+        credentials: XtreamCredentials,
+        mediaType: MediaType,
+        categoryId: String?,
+        categoryMap: Map<String, String>,
+        forceRefresh: Boolean
+    ): Result<List<VodItem>> {
+        val key = cacheKey(credentials, mediaType, categoryId)
+        if (!forceRefresh) {
+            vodCache[key]?.takeIf { it.isFresh(CONTENT_CACHE_TTL_MS) }?.let {
+                return Result.success(it.value)
+            }
+        }
+        val result = when (mediaType) {
+            MediaType.SERIES -> xtreamService.getSeriesStreams(credentials, categoryId, categoryMap)
+            else -> xtreamService.getVodStreams(credentials, categoryId, categoryMap)
+        }
+        result.getOrNull()?.let { items ->
+            vodCache[key] = CachedEntry(items, System.currentTimeMillis())
+        }
+        return result
+    }
+
+    /**
+     * Loads one media type category by category. See [loadXtreamContent].
+     * [publish] is invoked on [Dispatchers.Default] with deduplicated
+     * snapshots in category order; it must only update StateFlows.
+     */
+    private suspend fun <T> loadContentProgressively(
+        mediaType: MediaType,
+        categories: List<XtreamCategory>,
+        oldItems: List<T>,
+        fetchByCategory: suspend (XtreamCategory) -> Result<List<T>>,
+        fetchAll: suspend () -> Result<List<T>>,
+        idOf: (T) -> String,
+        categoryIdOf: (T) -> String?,
+        categoryNameOf: (T) -> String,
+        publish: (List<T>) -> Unit
+    ): Result<List<T>> {
+        if (categories.isEmpty()) {
+            // Panel without categories: single unfiltered call.
+            val result = fetchAll()
+            result.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            return result.onSuccess { items ->
+                withContext(Dispatchers.Default) { publish(items.distinctBy(idOf)) }
+            }
+        }
+
+        val publishIncrementally = oldItems.isEmpty()
+        val itemsByCategory = mutableMapOf<String, List<T>>()
+        val mergeMutex = Mutex()
+        var successCount = 0
+        var firstError: Throwable? = null
+
+        fun snapshot(): List<T> =
+            categories.flatMap { itemsByCategory[it.categoryId].orEmpty() }.distinctBy(idOf)
+
+        coroutineScope {
+            val semaphore = Semaphore(MAX_PARALLEL_CATEGORY_REQUESTS)
+            categories.forEach { category ->
+                launch {
+                    val key = categoryKey(mediaType, category.categoryId)
+                    val result = semaphore.withPermit {
+                        _loadingCategoryKeys.update { it + key }
+                        try {
+                            fetchByCategory(category)
+                        } finally {
+                            _loadingCategoryKeys.update { it - key }
+                        }
+                    }
+                    result.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+
+                    withContext(Dispatchers.Default) {
+                        mergeMutex.withLock {
+                            if (result.isSuccess) {
+                                successCount++
+                                itemsByCategory[category.categoryId] = result.getOrDefault(emptyList())
+                                _loadedCategoryKeys.update { it + key }
+                            } else {
+                                if (firstError == null) firstError = result.exceptionOrNull()
+                                // Keep this category's previous items on refresh failure.
+                                itemsByCategory[category.categoryId] = oldItems.filter { item ->
+                                    categoryIdOf(item) == category.categoryId ||
+                                        (categoryIdOf(item) == null &&
+                                            categoryNameOf(item).equals(category.categoryName, ignoreCase = true))
+                                }
+                            }
+                            if (publishIncrementally) publish(snapshot())
+                        }
+                    }
                 }
             }
         }
 
-        if (vodRes.isSuccess || seriesRes.isSuccess) {
-            val movies = if (vodRes.isSuccess) {
-                vodRes.getOrNull().orEmpty()
-            } else {
-                _vodItems.value.filter { it.type == MediaType.MOVIE }
-            }
-            val series = if (seriesRes.isSuccess) {
-                seriesRes.getOrNull().orEmpty()
-            } else {
-                _vodItems.value.filter { it.type == MediaType.SERIES }
-            }
-
-            val combined = (movies + series).map { item ->
-                if (item.id in favoriteVodIds) item.copy(isFavorite = true) else item
-            }
-            if (combined.isNotEmpty()) {
-                _vodItems.value = combined
-            }
-        }
-
-        val firstError = liveRes.exceptionOrNull() ?: vodRes.exceptionOrNull() ?: seriesRes.exceptionOrNull()
-        if (liveRes.isFailure && vodRes.isFailure && seriesRes.isFailure && firstError != null) {
-            Result.failure(firstError)
+        val finalItems = withContext(Dispatchers.Default) { snapshot().also(publish) }
+        return if (successCount > 0) {
+            Result.success(finalItems)
         } else {
-            Result.success(Unit)
+            Result.failure(firstError ?: IOException("Échec du chargement du catalogue"))
         }
     }
 
@@ -714,20 +917,7 @@ class AtlasLionRepository(
                 accountInfo.status
             )
 
-            _currentSubscriber.value = UserProfile(
-                id = "xtream_${creds.username}",
-                username = creds.username,
-                displayName = creds.username,
-                email = "${creds.username}@${xtreamService.normalizeServerUrl(creds.serverUrl).substringAfter("://")}",
-                role = UserRole.SUBSCRIBER,
-                status = if (accountInfo.status.equals("Active", ignoreCase = true)) AccountStatus.ACTIVE else AccountStatus.SUSPENDED,
-                activeSubscriptionId = "xtream_sub",
-                subscriptionTier = "Xtream Live + VOD (${accountInfo.maxConnections} Max Screen)",
-                expiryDate = accountInfo.expDateFormatted,
-                activeDevices = accountInfo.activeConnections,
-                maxDevices = accountInfo.maxConnections,
-                isAutoRenew = false
-            )
+            _currentSubscriber.value = xtreamSubscriberProfile(creds, accountInfo)
         } else {
             val authErr = authResult.exceptionOrNull()
             if (authErr is SecurityException || authErr is IllegalStateException) {
@@ -735,7 +925,8 @@ class AtlasLionRepository(
             }
         }
 
-        return loadXtreamContent(creds)
+        // Manual refresh always bypasses the cache so new provider content shows up.
+        return loadXtreamContent(creds, forceRefresh = true)
     }
 
     suspend fun getSeriesInfo(seriesId: String): Result<SeriesDetails> {
@@ -749,6 +940,18 @@ class AtlasLionRepository(
         _isXtreamAuthenticated.value = false
         _xtreamCredentials.value = null
         _xtreamAccountInfo.value = null
+        _currentSubscriber.value = null
+        // Empty state: nothing from the previous account stays visible/cached.
+        _channels.value = emptyList()
+        _vodItems.value = emptyList()
+        _liveCategories.value = emptyList()
+        _vodCategories.value = emptyList()
+        _seriesCategories.value = emptyList()
+        _loadedCategoryKeys.value = emptySet()
+        _loadingCategoryKeys.value = emptySet()
+        _catalogLastUpdatedAtMs.value = null
+        catalogAccountKey = null
+        clearXtreamCatalogCache()
         xtreamPreferencesManager?.clearCredentials()
         logActivity(user, "Xtream Codes account disconnected", "SUCCESS", "XTREAM", user)
     }
@@ -777,4 +980,3 @@ class AtlasLionRepository(
         return saved
     }
 }
-

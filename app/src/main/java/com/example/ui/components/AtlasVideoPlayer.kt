@@ -1,6 +1,14 @@
 package com.example.ui.components
 
+import android.app.Activity
+import android.app.UiModeManager
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
@@ -9,11 +17,12 @@ import androidx.compose.animation.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -22,6 +31,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -34,32 +45,51 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
 import com.example.model.StreamQuality
 import com.example.ui.theme.*
+import java.io.IOException
+import java.util.Locale
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private const val ATLAS_USER_AGENT = "IPTVSmartersPro/3.0.0 (Android; ATLAS LION Player)"
+private const val ATLAS_USER_AGENT = "AtlasLion/1.0 (Android; Atlas Lion Player)"
+private const val MAX_NETWORK_RETRIES = 5
+private const val PREF_AUDIO_LANGUAGE = "preferred_audio_language"
+private const val PREF_AUDIO_LABEL = "preferred_audio_label"
+private const val PREF_SUBTITLE_LANGUAGE = "preferred_subtitle_language"
+private const val PREF_SUBTITLE_LABEL = "preferred_subtitle_label"
+private const val SUBTITLES_OFF = "__off__"
 
 /**
- * Production Video Player for ATLAS LION using AndroidX Media3 / ExoPlayer.
- * Supports:
- * - Xtream Codes Live TV (MPEG-TS .ts and HLS .m3u8)
- * - Movies & Series VOD (MP4, MKV, TS)
- * - D-pad TV Remote navigation (Android TV / Box TV)
- * - Play / Pause / Seek / Fullscreen / Back controls
- * - Lifecycle-aware resource release
- * - Differentiated error handling (401/403/404/500/timeout)
+ * Lecteur vidéo ATLAS LION (AndroidX Media3 / ExoPlayer) pour les listes
+ * fournies par l'utilisateur.
+ *
+ * - Direct HLS (.m3u8) et MPEG-TS (.ts), VOD progressive (MP4, MKV, TS…)
+ * - Une seule instance ExoPlayer retenue entre aperçu et plein écran :
+ *   la bascule ne recrée ni ne libère le lecteur, la lecture continue.
+ * - Tampon adapté au direct, reprise automatique bornée sur erreur réseau.
+ * - Plein écran en paysage sur téléphone, orientation libre à la sortie ;
+ *   paysage maintenu sur Android TV.
+ * - Navigation D-pad (Android TV / box TV), contrôles lecture/pause/seek.
  */
 @OptIn(UnstableApi::class)
 @Composable
@@ -79,45 +109,153 @@ fun AtlasVideoPlayer(
     val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
 
-    var isPlaying by remember { mutableStateOf(true) }
-    var isLoading by remember { mutableStateOf(true) }
+    // Instance unique retenue hors composition : l'aperçu et le plein écran
+    // sont deux branches Compose différentes, un simple remember() serait
+    // recréé (et l'ancien libéré) à chaque bascule. Le holder conserve le
+    // même ExoPlayer, son tampon et sa position ; la libération réelle n'a
+    // lieu qu'après un délai de grâce sans aucun lecteur affiché.
+    val exoPlayer = remember { AtlasPlayerHolder.acquire(context) }
+
+    val latestStreamUrl by rememberUpdatedState(streamUrl)
+    val latestIsLive by rememberUpdatedState(isLive)
+    val latestOnError by rememberUpdatedState(onError)
+
+    var playWhenReadyState by remember { mutableStateOf(exoPlayer.playWhenReady) }
+    var isLoading by remember {
+        mutableStateOf(
+            exoPlayer.playbackState == Player.STATE_BUFFERING ||
+                (AtlasPlayerHolder.loadedStreamUrl == streamUrl &&
+                    exoPlayer.playbackState == Player.STATE_IDLE && !streamUrl.isNullOrBlank())
+        )
+    }
     var playerError by remember { mutableStateOf<String?>(null) }
+    var retryMessage by remember { mutableStateOf<String?>(null) }
+    var retryJob by remember { mutableStateOf<Job?>(null) }
+    var positionBeforeErrorMs by remember { mutableLongStateOf(0L) }
     var areControlsVisible by remember { mutableStateOf(true) }
-    var currentPositionMs by remember { mutableLongStateOf(0L) }
-    var totalDurationMs by remember { mutableLongStateOf(0L) }
+    var currentPositionMs by remember { mutableLongStateOf(exoPlayer.currentPosition.coerceAtLeast(0L)) }
+    var totalDurationMs by remember { mutableLongStateOf(exoPlayer.duration.coerceAtLeast(0L)) }
 
-    // Build ExoPlayer with IPTV Smarters User-Agent & cross-protocol redirects
-    val exoPlayer = remember(context) {
-        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent(ATLAS_USER_AGENT)
-            .setConnectTimeoutMs(15000)
-            .setReadTimeoutMs(20000)
-            .setAllowCrossProtocolRedirects(true)
+    // --- Pistes audio / sous-titres ---------------------------------------
+    var showTrackMenu by remember { mutableStateOf(false) }
+    var tracksVersion by remember { mutableIntStateOf(0) }
+    val trackMenuFocusRequester = remember { FocusRequester() }
+    val trackButtonFocusRequester = remember { FocusRequester() }
+    val trackPrefs = remember(context) {
+        context.applicationContext.getSharedPreferences("atlas_player_prefs", Context.MODE_PRIVATE)
+    }
 
-        val mediaSourceFactory = DefaultMediaSourceFactory(httpDataSourceFactory)
+    fun closeTrackMenu() {
+        showTrackMenu = false
+        // Rend le focus D-pad au bouton qui a ouvert le menu.
+        coroutineScope.launch {
+            delay(60)
+            runCatching { trackButtonFocusRequester.requestFocus() }
+        }
+    }
 
-        ExoPlayer.Builder(context)
-            .setMediaSourceFactory(mediaSourceFactory)
-            .setSeekBackIncrementMs(10000)
-            .setSeekForwardIncrementMs(10000)
-            .build().apply {
-                playWhenReady = true
-                repeatMode = Player.REPEAT_MODE_OFF
+    fun onAudioTrackSelected(option: AtlasTrackOption) {
+        selectTrack(exoPlayer, option)
+        AtlasPlayerHolder.preferredTracksAppliedForUrl = latestStreamUrl
+        trackPrefs.edit()
+            .putString(PREF_AUDIO_LANGUAGE, option.language.orEmpty())
+            .putString(PREF_AUDIO_LABEL, option.rawLabel.orEmpty())
+            .apply()
+        tracksVersion += 1
+    }
+
+    fun onSubtitleTrackSelected(option: AtlasTrackOption) {
+        selectTrack(exoPlayer, option)
+        AtlasPlayerHolder.preferredTracksAppliedForUrl = latestStreamUrl
+        trackPrefs.edit()
+            .putString(PREF_SUBTITLE_LANGUAGE, option.language.orEmpty())
+            .putString(PREF_SUBTITLE_LABEL, option.rawLabel.orEmpty())
+            .apply()
+        tracksVersion += 1
+    }
+
+    fun onSubtitlesDisabled() {
+        disableSubtitles(exoPlayer)
+        AtlasPlayerHolder.preferredTracksAppliedForUrl = latestStreamUrl
+        trackPrefs.edit()
+            .putString(PREF_SUBTITLE_LANGUAGE, SUBTITLES_OFF)
+            .putString(PREF_SUBTITLE_LABEL, "")
+            .apply()
+        tracksVersion += 1
+    }
+
+    // Réapplique la langue préférée mémorisée quand un nouveau flux expose
+    // une piste correspondante, une seule fois par flux pour ne jamais
+    // contredire un choix manuel fait pendant la lecture.
+    fun applyPreferredTracks(tracks: Tracks) {
+        val url = latestStreamUrl
+        if (url.isNullOrBlank() || AtlasPlayerHolder.preferredTracksAppliedForUrl == url) return
+        val audioOptions = buildTrackOptions(tracks, C.TRACK_TYPE_AUDIO)
+        val subtitleOptions = buildTrackOptions(tracks, C.TRACK_TYPE_TEXT)
+        if (audioOptions.isEmpty() && subtitleOptions.isEmpty()) return
+
+        var audioResolved = true
+        val preferredAudioLanguage = trackPrefs.getString(PREF_AUDIO_LANGUAGE, null)
+        val preferredAudioLabel = trackPrefs.getString(PREF_AUDIO_LABEL, null)
+        if (!preferredAudioLanguage.isNullOrBlank() || !preferredAudioLabel.isNullOrBlank()) {
+            val match = findPreferredTrack(audioOptions, preferredAudioLanguage, preferredAudioLabel)
+            audioResolved = match != null
+            if (match != null && !match.isSelected) selectTrack(exoPlayer, match)
+        }
+
+        var subtitlesResolved = true
+        val preferredSubtitleLanguage = trackPrefs.getString(PREF_SUBTITLE_LANGUAGE, null)
+        val preferredSubtitleLabel = trackPrefs.getString(PREF_SUBTITLE_LABEL, null)
+        when {
+            preferredSubtitleLanguage == SUBTITLES_OFF -> disableSubtitles(exoPlayer)
+            !preferredSubtitleLanguage.isNullOrBlank() || !preferredSubtitleLabel.isNullOrBlank() -> {
+                val match = findPreferredTrack(
+                    subtitleOptions, preferredSubtitleLanguage, preferredSubtitleLabel
+                )
+                subtitlesResolved = match != null
+                if (match != null && !match.isSelected) selectTrack(exoPlayer, match)
             }
+        }
+
+        if (audioResolved && subtitlesResolved) {
+            AtlasPlayerHolder.preferredTracksAppliedForUrl = url
+        }
+    }
+
+    // --- Orientation -------------------------------------------------------
+    // Téléphone : plein écran = paysage capteur, sortie = orientation libre
+    // (UNSPECIFIED laisse le système/manifeste décider et respecte le
+    // verrouillage de rotation de l'utilisateur). Android TV : paysage forcé.
+    val activity = remember(context) { context.findActivity() }
+    val isTv = remember(context) { context.isTelevision() }
+
+    // Compteur partagé : quand l'aperçu laisse la place au plein écran (ou
+    // l'inverse), le dispose de l'ancienne branche ne doit pas restaurer
+    // l'orientation libre par-dessus celle que la nouvelle vient de poser.
+    DisposableEffect(activity, isTv) {
+        AtlasPlayerHolder.retainOrientation()
+        onDispose { AtlasPlayerHolder.releaseOrientation(activity, isTv) }
+    }
+    LaunchedEffect(isFullscreen, isTv, activity) {
+        activity?.requestedOrientation = when {
+            isTv -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            isFullscreen -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
     }
 
     // Auto-hide HUD controls after 5 seconds of continuous playback
-    LaunchedEffect(areControlsVisible, isPlaying) {
-        if (areControlsVisible && isPlaying && playerError == null) {
+    LaunchedEffect(areControlsVisible, playWhenReadyState, playerError, showTrackMenu) {
+        if (areControlsVisible && playWhenReadyState && playerError == null && !showTrackMenu) {
             delay(5000)
             areControlsVisible = false
         }
     }
 
     // Periodic progress tracker for VOD seeking
-    LaunchedEffect(exoPlayer, isLive) {
-        while (!isLive) {
-            if (exoPlayer.isPlaying) {
+    LaunchedEffect(exoPlayer) {
+        while (true) {
+            if (!latestIsLive && exoPlayer.isPlaying) {
                 currentPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
                 totalDurationMs = exoPlayer.duration.coerceAtLeast(0L)
             }
@@ -125,41 +263,63 @@ fun AtlasVideoPlayer(
         }
     }
 
-    // Set MediaItem when streamUrl changes
+    // Charge le flux uniquement s'il change. Même URL après une bascule
+    // aperçu <-> plein écran : on ne recharge rien, on restaure seulement
+    // l'intention de lecture (le detach avait mis en pause pendant la grâce).
     LaunchedEffect(streamUrl, exoPlayer) {
         if (streamUrl.isNullOrBlank()) {
+            retryJob?.cancel()
+            retryMessage = null
+            AtlasPlayerHolder.clearLoadedStream()
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
             isLoading = false
             playerError = "Aucun flux disponible pour cette chaîne / vidéo"
             return@LaunchedEffect
         }
 
+        if (AtlasPlayerHolder.loadedStreamUrl == streamUrl) {
+            playerError = null
+            if (exoPlayer.playbackState == Player.STATE_IDLE) {
+                // Source en erreur ou arrêtée : re-préparer la même source
+                // sans la recréer (le compteur de reprises reste borné).
+                isLoading = true
+                exoPlayer.prepare()
+            } else {
+                isLoading = exoPlayer.playbackState == Player.STATE_BUFFERING
+            }
+            exoPlayer.playWhenReady = AtlasPlayerHolder.desiredPlayWhenReady
+            return@LaunchedEffect
+        }
+
         isLoading = true
         playerError = null
+        retryMessage = null
+        retryJob?.cancel()
+        AtlasPlayerHolder.retryAttempts = 0
+        AtlasPlayerHolder.desiredPlayWhenReady = true
+        AtlasPlayerHolder.preferredTracksAppliedForUrl = null
+        positionBeforeErrorMs = 0L
+        currentPositionMs = 0L
+        totalDurationMs = 0L
 
         try {
-            val uri = Uri.parse(streamUrl)
-            val mediaItemBuilder = MediaItem.Builder().setUri(uri)
+            val mediaItem = MediaItem.Builder()
+                .setUri(Uri.parse(streamUrl))
+                .apply { mimeTypeForStream(streamUrl)?.let { setMimeType(it) } }
+                .build()
 
-            // Explicit MIME hints for Xtream Codes
-            when {
-                streamUrl.contains(".m3u8", ignoreCase = true) -> {
-                    mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-                }
-                streamUrl.contains(".mp4", ignoreCase = true) -> {
-                    mediaItemBuilder.setMimeType(MimeTypes.VIDEO_MP4)
-                }
-                streamUrl.contains(".mkv", ignoreCase = true) -> {
-                    mediaItemBuilder.setMimeType(MimeTypes.VIDEO_MATROSKA)
-                }
-            }
-
-            exoPlayer.setMediaItem(mediaItemBuilder.build())
+            // HLS / MPEG-TS / progressif choisis selon l'extension réelle du
+            // chemin (les paramètres de requête sont ignorés), repli sur la
+            // fabrique par défaut pour les URL sans extension.
+            exoPlayer.setMediaSource(AtlasPlayerHolder.createMediaSource(streamUrl, mediaItem))
+            AtlasPlayerHolder.markLoadedStream(streamUrl)
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
         } catch (e: Exception) {
             isLoading = false
             playerError = "Impossible d'initialiser le flux : ${e.localizedMessage}"
-            onError?.invoke(playerError ?: "", false)
+            latestOnError?.invoke(playerError ?: "", false)
         }
     }
 
@@ -168,88 +328,149 @@ fun AtlasVideoPlayer(
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 when (playbackState) {
-                    Player.STATE_BUFFERING -> {
-                        isLoading = true
-                    }
+                    Player.STATE_BUFFERING -> isLoading = true
                     Player.STATE_READY -> {
                         isLoading = false
                         playerError = null
+                        retryMessage = null
+                        retryJob?.cancel()
+                        retryJob = null
+                        AtlasPlayerHolder.retryAttempts = 0
                         totalDurationMs = exoPlayer.duration.coerceAtLeast(0L)
                     }
                     Player.STATE_ENDED -> {
                         isLoading = false
-                        isPlaying = false
+                        AtlasPlayerHolder.resumeAfterForeground = false
                     }
                     Player.STATE_IDLE -> {}
                 }
             }
 
-            override fun onIsPlayingChanged(playing: Boolean) {
-                isPlaying = playing
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                playWhenReadyState = playWhenReady
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                tracksVersion += 1
+                applyPreferredTracks(tracks)
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                isLoading = false
-                val cause = error.cause
-                val isHttpError = cause is HttpDataSource.InvalidResponseCodeException
-                val responseCode = if (isHttpError) (cause as HttpDataSource.InvalidResponseCodeException).responseCode else 0
-
-                val (message, isLimitSuspected) = when {
-                    responseCode == 401 || responseCode == 403 -> {
-                        Pair(
-                            "Accès au flux refusé (HTTP $responseCode). Vérifiez votre abonnement ou assurez-vous qu'aucun autre appareil ne lit ce compte.",
-                            true
-                        )
-                    }
-                    responseCode == 404 -> {
-                        Pair("Flux momentanément indisponible sur le serveur (HTTP 404).", false)
-                    }
-                    responseCode >= 500 -> {
-                        Pair("Erreur interne du serveur IPTV (HTTP $responseCode).", false)
-                    }
-                    cause is java.net.ConnectException || cause is java.net.UnknownHostException -> {
-                        Pair("Impossible de contacter le serveur du fournisseur IPTV.", false)
-                    }
-                    cause is java.net.SocketTimeoutException -> {
-                        Pair("Délai de connexion dépassé (Timeout). Flux trop lent.", false)
-                    }
-                    else -> {
-                        Pair("Erreur de décodage du flux : ${error.localizedMessage ?: error.errorCodeName}", false)
-                    }
+                val responseCode = error.httpResponseCode()
+                val causes = generateSequence<Throwable>(error.cause) { it.cause }.toList()
+                if (!latestIsLive) {
+                    positionBeforeErrorMs = exoPlayer.currentPosition.coerceAtLeast(0L)
                 }
 
+                // Reprise automatique bornée sur erreur réseau transitoire :
+                // 5 tentatives max, backoff 1 s, 2 s, 4 s, 8 s, 15 s.
+                // 401/403/404 et erreurs de décodage ne sont pas réessayés.
+                if (isRetryableNetworkError(error, responseCode) &&
+                    AtlasPlayerHolder.retryAttempts < MAX_NETWORK_RETRIES &&
+                    !latestStreamUrl.isNullOrBlank()
+                ) {
+                    AtlasPlayerHolder.retryAttempts += 1
+                    val attempt = AtlasPlayerHolder.retryAttempts
+                    val backoffMs = (1_000L shl (attempt - 1)).coerceAtMost(15_000L)
+                    val urlAtError = latestStreamUrl
+                    isLoading = true
+                    playerError = null
+                    retryMessage = "Reconnexion au flux… tentative $attempt/$MAX_NETWORK_RETRIES"
+                    retryJob?.cancel()
+                    retryJob = coroutineScope.launch {
+                        delay(backoffMs)
+                        if (latestStreamUrl == urlAtError &&
+                            AtlasPlayerHolder.loadedStreamUrl == urlAtError &&
+                            AtlasPlayerHolder.isRetained(exoPlayer)
+                        ) {
+                            if (latestIsLive) {
+                                exoPlayer.seekToDefaultPosition()
+                            }
+                            exoPlayer.prepare()
+                            if (!latestIsLive && positionBeforeErrorMs > 0L) {
+                                exoPlayer.seekTo(positionBeforeErrorMs)
+                            }
+                            exoPlayer.playWhenReady = AtlasPlayerHolder.desiredPlayWhenReady
+                        }
+                    }
+                    return
+                }
+
+                isLoading = false
+                retryMessage = null
+                val (message, isLimitSuspected) = when {
+                    responseCode == 401 || responseCode == 403 -> Pair(
+                        "Accès au flux refusé (HTTP $responseCode). Vérifiez votre liste ou assurez-vous qu'aucun autre appareil ne lit ce compte.",
+                        true
+                    )
+                    responseCode == 404 -> Pair(
+                        "Flux momentanément indisponible sur le serveur de votre liste (HTTP 404).",
+                        false
+                    )
+                    responseCode != null && responseCode >= 500 -> Pair(
+                        "Erreur interne du serveur de votre liste (HTTP $responseCode).",
+                        false
+                    )
+                    causes.any { it is java.net.SocketTimeoutException } -> Pair(
+                        "Délai de connexion dépassé (Timeout). Flux trop lent.",
+                        false
+                    )
+                    causes.any {
+                        it is java.net.ConnectException || it is java.net.UnknownHostException
+                    } -> Pair(
+                        "Impossible de contacter le serveur de votre liste.",
+                        false
+                    )
+                    else -> Pair(
+                        "Erreur de lecture du flux : ${error.localizedMessage ?: error.errorCodeName}",
+                        false
+                    )
+                }
                 playerError = message
-                onError?.invoke(message, isLimitSuspected)
+                latestOnError?.invoke(message, isLimitSuspected)
             }
         }
 
         exoPlayer.addListener(listener)
-
+        // Lecteur retenu déjà chargé (bascule aperçu/plein écran) : les
+        // pistes sont déjà connues, appliquer la préférence si besoin.
+        applyPreferredTracks(exoPlayer.currentTracks)
         onDispose {
+            retryJob?.cancel()
             exoPlayer.removeListener(listener)
         }
     }
 
-    // Lifecycle Observer: pause on stop, release properly on dispose
+    // Cycle de vie : pause en arrière-plan, reprise au retour si la lecture
+    // était voulue. Aucune libération ici (ni ON_DESTROY, ni dispose) : le
+    // seul point de release() est le holder, après le délai de grâce, ce qui
+    // supprime la double libération et la coupure à la bascule plein écran.
     DisposableEffect(lifecycleOwner, exoPlayer) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    AtlasPlayerHolder.resumeAfterForeground =
+                        AtlasPlayerHolder.desiredPlayWhenReady && exoPlayer.playWhenReady
                     exoPlayer.pause()
                 }
-                Lifecycle.Event.ON_DESTROY -> {
-                    exoPlayer.release()
+                Lifecycle.Event.ON_RESUME -> {
+                    if (AtlasPlayerHolder.resumeAfterForeground) {
+                        exoPlayer.playWhenReady = true
+                    }
+                    AtlasPlayerHolder.resumeAfterForeground = false
                 }
                 else -> {}
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-            exoPlayer.stop()
-            exoPlayer.release()
-        }
+    // Détachement de cette branche Compose : décrémente le compteur du
+    // holder. Si l'autre branche (aperçu/plein écran) prend le relais, le
+    // lecteur n'est ni arrêté ni libéré ; sinon libération différée unique.
+    DisposableEffect(exoPlayer) {
+        onDispose { AtlasPlayerHolder.detach(exoPlayer) }
     }
 
     // Android TV Back Button handling in fullscreen
@@ -260,6 +481,20 @@ fun AtlasVideoPlayer(
             } else if (onBackClick != null) {
                 onBackClick()
             }
+        }
+    }
+
+    // Déclaré après le handler plein écran : Retour ferme d'abord le menu
+    // des langues, sans quitter le lecteur.
+    BackHandler(enabled = showTrackMenu) {
+        closeTrackMenu()
+    }
+
+    // Focus initial du menu sur la piste audio active (ou la première).
+    LaunchedEffect(showTrackMenu) {
+        if (showTrackMenu) {
+            delay(60)
+            runCatching { trackMenuFocusRequester.requestFocus() }
         }
     }
 
@@ -285,10 +520,17 @@ fun AtlasVideoPlayer(
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
                     setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                    // Garde la dernière image pendant un reset/reconnexion
+                    // plutôt qu'un écran noir.
+                    setKeepContentOnPlayerReset(true)
                 }
             },
             update = { playerView ->
-                playerView.player = exoPlayer
+                // Ne ré-attacher la surface que si elle change vraiment :
+                // réassigner le même lecteur provoque un clignotement.
+                if (playerView.player != exoPlayer) {
+                    playerView.player = exoPlayer
+                }
             },
             modifier = Modifier.fillMaxSize()
         )
@@ -311,7 +553,8 @@ fun AtlasVideoPlayer(
                         modifier = Modifier.size(46.dp)
                     )
                     Text(
-                        text = if (isLive) "Chargement du direct..." else "Mise en mémoire tampon...",
+                        text = retryMessage
+                            ?: if (isLive) "Chargement du direct..." else "Mise en mémoire tampon...",
                         color = AtlasGold,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium
@@ -350,10 +593,20 @@ fun AtlasVideoPlayer(
                         text = "Réessayer la lecture",
                         icon = Icons.Default.Refresh,
                         onClick = {
-                            playerError = null
-                            isLoading = true
-                            exoPlayer.prepare()
-                            exoPlayer.play()
+                            if (!streamUrl.isNullOrBlank()) {
+                                retryJob?.cancel()
+                                AtlasPlayerHolder.retryAttempts = 0
+                                AtlasPlayerHolder.desiredPlayWhenReady = true
+                                playerError = null
+                                retryMessage = null
+                                isLoading = true
+                                if (isLive) exoPlayer.seekToDefaultPosition()
+                                exoPlayer.prepare()
+                                if (!isLive && positionBeforeErrorMs > 0L) {
+                                    exoPlayer.seekTo(positionBeforeErrorMs)
+                                }
+                                exoPlayer.playWhenReady = true
+                            }
                         }
                     )
                 }
@@ -452,6 +705,20 @@ fun AtlasVideoPlayer(
                     ) {
                         QualityBadge(quality = quality)
 
+                        PlayerIconButton(
+                            icon = Icons.Default.Subtitles,
+                            contentDescription = "Langues et sous-titres",
+                            focusRequester = trackButtonFocusRequester,
+                            onClick = {
+                                if (showTrackMenu) {
+                                    closeTrackMenu()
+                                } else {
+                                    areControlsVisible = true
+                                    showTrackMenu = true
+                                }
+                            }
+                        )
+
                         if (onFullscreenToggle != null) {
                             PlayerIconButton(
                                 icon = if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
@@ -493,20 +760,32 @@ fun AtlasVideoPlayer(
                                 color = if (isFocused) Color.White else AtlasGoldLight,
                                 shape = CircleShape
                             )
-                            .focusable(interactionSource = focusInteractionSource)
-                            .clickable {
-                                if (isPlaying) {
-                                    exoPlayer.pause()
-                                } else {
-                                    exoPlayer.play()
+                            .clickable(
+                                interactionSource = focusInteractionSource,
+                                indication = null
+                            ) {
+                                when {
+                                    exoPlayer.playbackState == Player.STATE_ENDED -> {
+                                        AtlasPlayerHolder.desiredPlayWhenReady = true
+                                        exoPlayer.seekTo(0L)
+                                        exoPlayer.play()
+                                    }
+                                    exoPlayer.playWhenReady -> {
+                                        AtlasPlayerHolder.desiredPlayWhenReady = false
+                                        exoPlayer.pause()
+                                    }
+                                    else -> {
+                                        AtlasPlayerHolder.desiredPlayWhenReady = true
+                                        exoPlayer.play()
+                                    }
                                 }
                             }
                             .testTag("player_toggle_play_pause"),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = if (isPlaying) "Pause" else "Lecture",
+                            imageVector = if (playWhenReadyState) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = if (playWhenReadyState) "Pause" else "Lecture",
                             tint = AtlasBlack,
                             modifier = Modifier.size(36.dp)
                         )
@@ -582,16 +861,135 @@ fun AtlasVideoPlayer(
                                         .background(Color.Red)
                                 )
                                 Text(
-                                    text = "DIRECT XTREAM • HLS/TS",
+                                    text = "DIRECT • ${streamFormatLabel(streamUrl)}",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = AtlasGold
                                 )
                             }
                             Text(
-                                text = "Faible latence",
+                                text = "Flux de votre liste",
                                 fontSize = 11.sp,
                                 color = AtlasTextMuted
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Menu des pistes audio et sous-titres du flux en cours.
+        if (showTrackMenu) {
+            // Lecture de tracksVersion : recompose le menu quand Media3
+            // signale de nouvelles pistes ou un changement de sélection.
+            val currentTracksVersion = tracksVersion
+            val audioOptions = remember(currentTracksVersion, showTrackMenu) {
+                buildTrackOptions(exoPlayer.currentTracks, C.TRACK_TYPE_AUDIO)
+            }
+            val subtitleOptions = remember(currentTracksVersion, showTrackMenu) {
+                buildTrackOptions(exoPlayer.currentTracks, C.TRACK_TYPE_TEXT)
+            }
+            val subtitlesAreOff = subtitleOptions.none { it.isSelected }
+            val initialFocusOption = audioOptions.firstOrNull { it.isSelected }
+                ?: audioOptions.firstOrNull()
+
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color.Black.copy(alpha = 0.93f),
+                border = androidx.compose.foundation.BorderStroke(1.dp, AtlasSurfaceBorder),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 64.dp, end = 14.dp)
+                    .widthIn(min = 240.dp, max = 320.dp)
+                    .heightIn(max = 560.dp)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { /* consomme les clics hors options */ }
+                    .testTag("atlas_track_menu")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Langues",
+                            color = AtlasTextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        PlayerIconButton(
+                            icon = Icons.Default.Close,
+                            contentDescription = "Fermer le menu des langues",
+                            size = 32.dp,
+                            onClick = { closeTrackMenu() }
+                        )
+                    }
+
+                    Text(
+                        text = "Audio",
+                        color = AtlasGold,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (audioOptions.isEmpty()) {
+                        Text(
+                            text = "Aucune piste audio détectée dans ce flux",
+                            color = AtlasTextMuted,
+                            fontSize = 12.sp
+                        )
+                    } else {
+                        audioOptions.forEach { option ->
+                            TrackMenuItem(
+                                label = option.label,
+                                isSelected = option.isSelected,
+                                focusRequester = if (option === initialFocusOption) {
+                                    trackMenuFocusRequester
+                                } else {
+                                    null
+                                },
+                                onClick = { onAudioTrackSelected(option) }
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Sous-titres",
+                        color = AtlasGold,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    TrackMenuItem(
+                        label = "Désactivés",
+                        isSelected = subtitlesAreOff,
+                        focusRequester = if (initialFocusOption == null) {
+                            trackMenuFocusRequester
+                        } else {
+                            null
+                        },
+                        onClick = { onSubtitlesDisabled() }
+                    )
+                    if (subtitleOptions.isEmpty()) {
+                        Text(
+                            text = "Aucun sous-titre dans ce flux",
+                            color = AtlasTextMuted,
+                            fontSize = 12.sp
+                        )
+                    } else {
+                        subtitleOptions.forEach { option ->
+                            TrackMenuItem(
+                                label = option.label,
+                                isSelected = option.isSelected,
+                                focusRequester = null,
+                                onClick = { onSubtitleTrackSelected(option) }
                             )
                         }
                     }
@@ -601,12 +999,409 @@ fun AtlasVideoPlayer(
     }
 }
 
+/**
+ * Détient l'unique ExoPlayer de l'application.
+ *
+ * L'aperçu et le plein écran sont deux branches Compose distinctes : quand
+ * l'une remplace l'autre, l'ancienne est disposée. Un lecteur en remember()
+ * serait donc libéré puis recréé (coupure, re-buffering). Ici, chaque
+ * branche acquiert/détache une référence ; la libération réelle n'a lieu
+ * qu'après [RELEASE_GRACE_MS] sans aucune branche affichée, en un seul
+ * point, ce qui exclut toute double libération.
+ *
+ * Conséquence assumée : une seule surface de lecture à la fois (aperçu OU
+ * plein écran), ce qui correspond à l'usage actuel des écrans Live/VOD.
+ */
+@OptIn(UnstableApi::class)
+private object AtlasPlayerHolder {
+    private const val RELEASE_GRACE_MS = 1_500L
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var player: ExoPlayer? = null
+    private var httpDataSourceFactory: DefaultHttpDataSource.Factory? = null
+    private var pendingRelease: Runnable? = null
+    private var referenceCount = 0
+    private var orientationReferenceCount = 0
+
+    var loadedStreamUrl: String? = null
+        private set
+    var desiredPlayWhenReady: Boolean = true
+    var resumeAfterForeground: Boolean = false
+    var retryAttempts: Int = 0
+    var preferredTracksAppliedForUrl: String? = null
+
+    @Synchronized
+    fun acquire(context: Context): ExoPlayer {
+        pendingRelease?.let { mainHandler.removeCallbacks(it) }
+        pendingRelease = null
+        player?.let { retained ->
+            referenceCount += 1
+            return retained
+        }
+
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent(ATLAS_USER_AGENT)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(20_000)
+            .setAllowCrossProtocolRedirects(true)
+        httpDataSourceFactory = httpFactory
+
+        // Tampon pensé pour le direct : démarrage après ~2,5 s de tampon,
+        // reprise après re-buffering à 5 s, réserve 15 à 50 s pour absorber
+        // les à-coups du serveur de la liste sans latence excessive.
+        // Le même lecteur sert la VOD (instance unique) : ce profil y reste
+        // correct, simplement moins agressif qu'un tampon VOD dédié.
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 15_000,
+                /* maxBufferMs = */ 50_000,
+                /* bufferForPlaybackMs = */ 2_500,
+                /* bufferForPlaybackAfterRebufferMs = */ 5_000
+            )
+            .setBackBuffer(30_000, true)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+
+        // applicationContext : le holder survit aux branches Compose, il ne
+        // doit pas retenir une Activity.
+        val created = ExoPlayer.Builder(context.applicationContext)
+            .setLoadControl(loadControl)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
+            .setHandleAudioBecomingNoisy(true)
+            .setSeekBackIncrementMs(10_000)
+            .setSeekForwardIncrementMs(10_000)
+            .build()
+            .apply { repeatMode = Player.REPEAT_MODE_OFF }
+        player = created
+        referenceCount = 1
+        return created
+    }
+
+    @Synchronized
+    fun detach(detached: ExoPlayer) {
+        if (player !== detached) return
+        referenceCount = (referenceCount - 1).coerceAtLeast(0)
+        if (referenceCount > 0) return
+        // Silence pendant la grâce ; desiredPlayWhenReady est conservé pour
+        // reprendre à l'identique si l'autre branche prend le relais.
+        detached.pause()
+        pendingRelease?.let { mainHandler.removeCallbacks(it) }
+        val releaseRunnable = Runnable { releaseRetainedPlayer(detached) }
+        pendingRelease = releaseRunnable
+        mainHandler.postDelayed(releaseRunnable, RELEASE_GRACE_MS)
+    }
+
+    @Synchronized
+    private fun releaseRetainedPlayer(expected: ExoPlayer) {
+        if (player !== expected || referenceCount > 0) return
+        // Références nullées AVANT release() : aucun second appel possible.
+        player = null
+        httpDataSourceFactory = null
+        pendingRelease = null
+        loadedStreamUrl = null
+        desiredPlayWhenReady = true
+        resumeAfterForeground = false
+        retryAttempts = 0
+        preferredTracksAppliedForUrl = null
+        expected.stop()
+        expected.clearMediaItems()
+        expected.release()
+    }
+
+    @Synchronized
+    fun isRetained(candidate: ExoPlayer): Boolean = player === candidate
+
+    fun markLoadedStream(url: String) {
+        loadedStreamUrl = url
+    }
+
+    fun clearLoadedStream() {
+        loadedStreamUrl = null
+    }
+
+    /**
+     * Choisit la source selon l'extension du chemin : HLS pour .m3u8,
+     * progressif (extracteur MPEG-TS/MP4/Matroska) pour .ts et la VOD,
+     * fabrique par défaut pour les URL sans extension des listes
+     * utilisateur (elle retombe alors sur le progressif).
+     */
+    fun createMediaSource(streamUrl: String, mediaItem: MediaItem): MediaSource {
+        val httpFactory = checkNotNull(httpDataSourceFactory) {
+            "AtlasPlayerHolder.acquire() doit être appelé avant createMediaSource()"
+        }
+        return when (streamExtension(streamUrl)) {
+            "m3u8", "m3u" -> HlsMediaSource.Factory(httpFactory)
+                .setAllowChunklessPreparation(true)
+                .createMediaSource(mediaItem)
+            "ts", "mp4", "mkv", "webm", "mov", "avi", "mp3", "aac" ->
+                ProgressiveMediaSource.Factory(httpFactory).createMediaSource(mediaItem)
+            else -> DefaultMediaSourceFactory(httpFactory).createMediaSource(mediaItem)
+        }
+    }
+
+    @Synchronized
+    fun retainOrientation() {
+        orientationReferenceCount += 1
+    }
+
+    @Synchronized
+    fun releaseOrientation(activity: Activity?, isTv: Boolean) {
+        orientationReferenceCount = (orientationReferenceCount - 1).coerceAtLeast(0)
+        if (orientationReferenceCount > 0) return
+        // Plus aucun lecteur affiché : téléphone en orientation libre,
+        // Android TV reste en paysage forcé.
+        activity?.requestedOrientation = if (isTv) {
+            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+}
+
+/** Extension du dernier segment du chemin, requête ignorée ; indices de requête en repli. */
+private fun streamExtension(streamUrl: String): String {
+    val uri = runCatching { Uri.parse(streamUrl) }.getOrNull() ?: return ""
+    val lastSegment = uri.path?.trimEnd('/')?.substringAfterLast('/').orEmpty()
+    val extension = lastSegment.substringAfterLast('.', "").lowercase()
+    if (extension.isNotEmpty() && extension.length <= 5) return extension
+    val query = uri.query?.lowercase().orEmpty()
+    return when {
+        "m3u8" in query -> "m3u8"
+        "output=ts" in query || "type=ts" in query -> "ts"
+        else -> ""
+    }
+}
+
+private fun mimeTypeForStream(streamUrl: String): String? = when (streamExtension(streamUrl)) {
+    "m3u8", "m3u" -> MimeTypes.APPLICATION_M3U8
+    "ts" -> "video/mp2t"
+    "mp4", "mov" -> MimeTypes.VIDEO_MP4
+    "mkv" -> MimeTypes.VIDEO_MATROSKA
+    else -> null
+}
+
+private fun streamFormatLabel(streamUrl: String?): String =
+    when (streamUrl?.let { streamExtension(it) }) {
+        "m3u8", "m3u" -> "HLS"
+        "ts" -> "MPEG-TS"
+        else -> "FLUX"
+    }
+
+private fun PlaybackException.httpResponseCode(): Int? {
+    var cause: Throwable? = cause
+    while (cause != null) {
+        if (cause is HttpDataSource.InvalidResponseCodeException) return cause.responseCode
+        cause = cause.cause
+    }
+    return null
+}
+
+/** Erreurs réseau transitoires réessayables ; jamais l'auth, le 404 ni le décodage. */
+private fun isRetryableNetworkError(error: PlaybackException, httpResponseCode: Int?): Boolean {
+    if (httpResponseCode != null) {
+        return httpResponseCode == 408 || httpResponseCode == 429 || httpResponseCode >= 500
+    }
+    val causes = generateSequence<Throwable>(error.cause) { it.cause }.toList()
+    if (causes.any {
+            it is HttpDataSource.CleartextNotPermittedException ||
+                it is HttpDataSource.InvalidContentTypeException
+        }
+    ) {
+        return false
+    }
+    if (error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+        error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+        error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+    ) {
+        return true
+    }
+    return causes.any { it is IOException }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+private fun Context.isTelevision(): Boolean {
+    val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+    return uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
+        packageManager.hasSystemFeature("android.software.leanback")
+}
+
+/** Une piste audio ou de sous-titres proposée dans le menu des langues. */
+private data class AtlasTrackOption(
+    val group: Tracks.Group,
+    val trackIndex: Int,
+    val label: String,
+    val language: String?,
+    val rawLabel: String?,
+    val isSelected: Boolean
+)
+
+private fun buildTrackOptions(tracks: Tracks, trackType: Int): List<AtlasTrackOption> {
+    val options = mutableListOf<AtlasTrackOption>()
+    var position = 0
+    tracks.groups
+        .filter { it.type == trackType }
+        .forEach { group ->
+            for (index in 0 until group.length) {
+                if (!group.isTrackSupported(index)) continue
+                position += 1
+                val format = group.getTrackFormat(index)
+                options += AtlasTrackOption(
+                    group = group,
+                    trackIndex = index,
+                    label = trackDisplayLabel(format, trackType, position),
+                    language = format.language,
+                    rawLabel = format.label,
+                    isSelected = group.isTrackSelected(index)
+                )
+            }
+        }
+    return options
+}
+
+/** Nom lisible : langue en français (Locale) + label de la piste si présent. */
+private fun trackDisplayLabel(format: Format, trackType: Int, position: Int): String {
+    val languageName = format.language
+        ?.takeIf { it.isNotBlank() && !it.equals("und", ignoreCase = true) }
+        ?.let { code ->
+            val locale = Locale.forLanguageTag(code.replace('_', '-'))
+            locale.getDisplayLanguage(Locale.FRENCH)
+                .takeIf { it.isNotBlank() && !it.equals(code, ignoreCase = true) }
+                ?.replaceFirstChar { it.titlecase(Locale.FRENCH) }
+        }
+    val rawLabel = format.label?.trim()?.takeIf { it.isNotEmpty() }
+    val base = when {
+        languageName != null && rawLabel != null &&
+            !rawLabel.contains(languageName, ignoreCase = true) ->
+            "$languageName • $rawLabel"
+        languageName != null -> languageName
+        rawLabel != null -> rawLabel
+        trackType == C.TRACK_TYPE_AUDIO -> "Piste audio $position"
+        else -> "Sous-titres $position"
+    }
+    if (trackType != C.TRACK_TYPE_AUDIO || format.channelCount <= 0) return base
+    val channels = when (format.channelCount) {
+        1 -> "Mono"
+        2 -> "Stéréo"
+        6 -> "5.1"
+        8 -> "7.1"
+        else -> "${format.channelCount} canaux"
+    }
+    return "$base • $channels"
+}
+
+private fun primaryLanguageSubtag(language: String?): String? =
+    language?.trim()?.lowercase()?.replace('_', '-')?.substringBefore('-')
+        ?.takeIf { it.isNotEmpty() && it != "und" }
+
+private fun findPreferredTrack(
+    options: List<AtlasTrackOption>,
+    preferredLanguage: String?,
+    preferredLabel: String?
+): AtlasTrackOption? {
+    val preferredSubtag = primaryLanguageSubtag(preferredLanguage)
+    if (preferredSubtag != null) {
+        val byLanguage = options.filter {
+            primaryLanguageSubtag(it.language) == preferredSubtag
+        }
+        byLanguage.firstOrNull { it.isSelected }?.let { return it }
+        byLanguage.firstOrNull()?.let { return it }
+    }
+    val label = preferredLabel?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return options.firstOrNull { it.rawLabel?.equals(label, ignoreCase = true) == true }
+}
+
+/** Applique immédiatement la piste choisie via un override Media3 par groupe. */
+@OptIn(UnstableApi::class)
+private fun selectTrack(player: ExoPlayer, option: AtlasTrackOption) {
+    val builder = player.trackSelectionParameters.buildUpon()
+    if (option.group.type == C.TRACK_TYPE_TEXT) {
+        builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+    }
+    builder.setOverrideForType(
+        TrackSelectionOverride(option.group.mediaTrackGroup, option.trackIndex)
+    )
+    player.trackSelectionParameters = builder.build()
+}
+
+@OptIn(UnstableApi::class)
+private fun disableSubtitles(player: ExoPlayer) {
+    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        .build()
+}
+
+@Composable
+private fun TrackMenuItem(
+    label: String,
+    isSelected: Boolean,
+    focusRequester: FocusRequester?,
+    onClick: () -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isFocused by interactionSource.collectIsFocusedAsState()
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = when {
+            isFocused -> AtlasGold
+            isSelected -> AtlasVioletDark
+            else -> Color.Transparent
+        },
+        border = androidx.compose.foundation.BorderStroke(
+            if (isFocused) 2.dp else 0.8.dp,
+            if (isFocused) Color.White else AtlasSurfaceBorder
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (focusRequester != null) Modifier.focusRequester(focusRequester)
+                else Modifier
+            )
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            )
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Check,
+                contentDescription = if (isSelected) "Piste sélectionnée" else null,
+                tint = when {
+                    isFocused -> AtlasBlack
+                    isSelected -> AtlasGold
+                    else -> Color.Transparent
+                },
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = label,
+                color = if (isFocused) AtlasBlack else AtlasTextPrimary,
+                fontSize = 13.sp,
+                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
 @Composable
 private fun PlayerIconButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     contentDescription: String,
     onClick: () -> Unit,
-    size: androidx.compose.ui.unit.Dp = 38.dp
+    size: androidx.compose.ui.unit.Dp = 38.dp,
+    focusRequester: FocusRequester? = null
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
@@ -621,8 +1416,16 @@ private fun PlayerIconButton(
         modifier = Modifier
             .size(size)
             .clip(CircleShape)
-            .focusable(interactionSource = interactionSource)
-            .clickable(onClick = onClick)
+            .then(
+                if (focusRequester != null) Modifier.focusRequester(focusRequester)
+                else Modifier
+            )
+            // Un seul interactionSource pour focus D-pad + clic tactile/OK.
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            )
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(

@@ -1,5 +1,9 @@
 package com.example
 
+import android.app.UiModeManager
+import android.content.Context
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -26,6 +30,14 @@ import com.example.ui.viewmodel.AtlasLionViewModel
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // TV: forced landscape. Phone/tablet: free rotation (portrait + landscape).
+        val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+        val isTv = uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+        requestedOrientation = if (isTv) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR
+        }
         enableEdgeToEdge()
         setContent {
             AtlasLionTheme {
@@ -69,10 +81,23 @@ fun AtlasLionAppShell(
         }
     }
 
-    // Android back navigation handler
+    // Android back navigation: return to the previous screen, not always Home.
+    val routeHistory = remember { mutableStateListOf<AtlasRoute>() }
+    LaunchedEffect(uiState.currentRoute) {
+        if (routeHistory.lastOrNull() != uiState.currentRoute) {
+            routeHistory.add(uiState.currentRoute)
+            if (routeHistory.size > 24) routeHistory.removeAt(0)
+        }
+    }
     if (uiState.currentRoute != AtlasRoute.Home) {
         BackHandler {
-            viewModel.navigateTo(AtlasRoute.Home)
+            // Drop the current route, then go to the one visited before it.
+            if (routeHistory.lastOrNull() == uiState.currentRoute) {
+                routeHistory.removeAt(routeHistory.lastIndex)
+            }
+            val previous = routeHistory.lastOrNull() ?: AtlasRoute.Home
+            if (routeHistory.isNotEmpty()) routeHistory.removeAt(routeHistory.lastIndex)
+            viewModel.navigateTo(previous)
         }
     }
 
@@ -202,15 +227,15 @@ fun AtlasLionAppShell(
         val isWideScreen = maxWidth >= 720.dp
 
         Row(modifier = Modifier.fillMaxSize()) {
-            // Adaptive Navigation Rail for Tablets / Large Screens / TV (Hidden on Smarters immersive screens)
-            val isSmartersScreen = uiState.currentRoute is AtlasRoute.Home ||
+            // Adaptive Navigation Rail for Tablets / Large Screens / TV (Hidden on immersive TV screens)
+            val isImmersiveScreen = uiState.currentRoute is AtlasRoute.Home ||
                 uiState.currentRoute is AtlasRoute.LiveTv ||
                 uiState.currentRoute is AtlasRoute.Movies ||
                 uiState.currentRoute is AtlasRoute.Series ||
                 uiState.currentRoute is AtlasRoute.Favorites
 
             if (isWideScreen &&
-                !isSmartersScreen &&
+                !isImmersiveScreen &&
                 uiState.currentRoute !is AtlasRoute.AdminDashboard &&
                 uiState.currentRoute !is AtlasRoute.AdminClients &&
                 uiState.currentRoute !is AtlasRoute.AdminPackages &&
@@ -229,7 +254,7 @@ fun AtlasLionAppShell(
                     .weight(1f)
                     .fillMaxHeight(),
                 topBar = {
-                    if (!isSmartersScreen) {
+                    if (!isImmersiveScreen) {
                         AtlasTopBar(
                             currentRoute = uiState.currentRoute,
                             userRole = currentSubscriber?.role ?: UserRole.SUBSCRIBER,
@@ -259,9 +284,9 @@ fun AtlasLionAppShell(
                     }
                 },
                 bottomBar = {
-                    // Bottom Navigation for Handheld Phones (Hidden on Smarters immersive screens)
+                    // Bottom Navigation for Handheld Phones (Hidden on immersive TV screens)
                     if (!isWideScreen &&
-                        !isSmartersScreen &&
+                        !isImmersiveScreen &&
                         uiState.currentRoute !is AtlasRoute.AdminDashboard &&
                         uiState.currentRoute !is AtlasRoute.AdminClients &&
                         uiState.currentRoute !is AtlasRoute.AdminPackages &&

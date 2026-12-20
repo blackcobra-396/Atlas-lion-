@@ -1,15 +1,13 @@
 package com.example.ui.components
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
-import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -21,21 +19,135 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
 import com.example.R
 import com.example.model.*
 import com.example.ui.theme.*
+
+/**
+ * Anneau de focus TV net et instantané (aucune animation) : bordure dorée épaisse
+ * quand l'élément détient le focus D-pad. À combiner avec le même
+ * [MutableInteractionSource] que le clickable/bouton concerné.
+ */
+@Composable
+fun Modifier.atlasFocusRing(
+    interactionSource: MutableInteractionSource,
+    shape: Shape = RoundedCornerShape(12.dp)
+): Modifier {
+    val isFocused by interactionSource.collectIsFocusedAsState()
+    return this.then(
+        if (isFocused) Modifier.border(2.5.dp, AtlasGold, shape) else Modifier
+    )
+}
+
+/**
+ * Image distante (affiche film/série, logo de chaîne) via Coil : taille de
+ * décodage réduite, caches mémoire + disque explicites, pas de crossfade
+ * (coûteux sur TV), placeholder uni et logo Atlas Lion en cas d'erreur.
+ * L'appelant ne compose ceci que si l'URL est non vide.
+ */
+@Composable
+fun AtlasRemoteImage(
+    url: String,
+    contentDescription: String?,
+    modifier: Modifier = Modifier,
+    decodeWidthPx: Int = 240,
+    decodeHeightPx: Int = 360
+) {
+    val context = LocalContext.current
+    val request = remember(url, decodeWidthPx, decodeHeightPx) {
+        ImageRequest.Builder(context)
+            .data(url)
+            .size(decodeWidthPx, decodeHeightPx)
+            .crossfade(false)
+            .memoryCachePolicy(CachePolicy.ENABLED)
+            .diskCachePolicy(CachePolicy.ENABLED)
+            .build()
+    }
+    AsyncImage(
+        model = request,
+        contentDescription = contentDescription,
+        placeholder = ColorPainter(AtlasCardSurface),
+        error = painterResource(id = R.drawable.ic_atlas_lion_logo),
+        contentScale = ContentScale.Crop,
+        modifier = modifier
+    )
+}
+
+/**
+ * Porte d'entrée volontaire pour un champ de recherche sur TV : le champ
+ * n'est PAS focusable au D-pad tant que l'utilisateur n'a pas validé
+ * l'overlay « Activer la recherche » (OK télécommande ou toucher). Évite
+ * le piège clavier quand on traverse l'écran. Dès que le champ perd le
+ * focus, il redevient non focusable.
+ *
+ * [content] reçoit le Modifier à appliquer au champ de texte.
+ */
+@Composable
+fun AtlasSearchFieldGate(
+    modifier: Modifier = Modifier,
+    shape: Shape = RoundedCornerShape(14.dp),
+    content: @Composable (Modifier) -> Unit
+) {
+    var armed by remember { mutableStateOf(false) }
+    var hadFocus by remember { mutableStateOf(false) }
+    val fieldFocusRequester = remember { FocusRequester() }
+    val overlayInteraction = remember { MutableInteractionSource() }
+
+    LaunchedEffect(armed) {
+        if (armed) runCatching { fieldFocusRequester.requestFocus() }
+    }
+
+    Box(modifier = modifier) {
+        content(
+            Modifier
+                .focusRequester(fieldFocusRequester)
+                .focusProperties { canFocus = armed }
+                .onFocusChanged { state ->
+                    if (state.isFocused) {
+                        hadFocus = true
+                    } else if (hadFocus) {
+                        hadFocus = false
+                        armed = false
+                    }
+                }
+        )
+        if (!armed) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .clip(shape)
+                    .atlasFocusRing(overlayInteraction, shape)
+                    .clickable(interactionSource = overlayInteraction, indication = null) {
+                        armed = true
+                    }
+                    .semantics { contentDescription = "Activer la recherche" }
+            )
+        }
+    }
+}
 
 @Composable
 fun AtlasTopBar(
@@ -74,10 +186,14 @@ fun AtlasTopBar(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 // Official Brand Logo & Wordmark
+                val brandInteraction = remember { MutableInteractionSource() }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.clickable { onSubscriberClick() }
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .atlasFocusRing(brandInteraction)
+                        .clickable(interactionSource = brandInteraction, indication = null) { onSubscriberClick() }
                 ) {
                     Box(
                         modifier = Modifier
@@ -132,6 +248,7 @@ fun AtlasTopBar(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     // Xtream Codes IPTV Connection Indicator / Button
+                    val xtreamInteraction = remember { MutableInteractionSource() }
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = if (isXtreamAuthenticated) AtlasSuccessGreen.copy(alpha = 0.15f) else AtlasCardSurface,
@@ -140,7 +257,8 @@ fun AtlasTopBar(
                             if (isXtreamAuthenticated) AtlasSuccessGreen else AtlasGold
                         ),
                         modifier = Modifier
-                            .clickable { onXtreamClick() }
+                            .atlasFocusRing(xtreamInteraction, RoundedCornerShape(16.dp))
+                            .clickable(interactionSource = xtreamInteraction, indication = null) { onXtreamClick() }
                             .testTag("xtream_topbar_chip")
                     ) {
                         Row(
@@ -164,6 +282,7 @@ fun AtlasTopBar(
                     }
 
                     // Safe Environment Indicator
+                    val backendInteraction = remember { MutableInteractionSource() }
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = if (isFirebaseConfigured) AtlasSuccessGreen.copy(alpha = 0.15f) else AtlasVioletDark,
@@ -172,7 +291,8 @@ fun AtlasTopBar(
                             if (isFirebaseConfigured) AtlasSuccessGreen else AtlasViolet
                         ),
                         modifier = Modifier
-                            .clickable { onFirebaseConfigClick() }
+                            .atlasFocusRing(backendInteraction, RoundedCornerShape(16.dp))
+                            .clickable(interactionSource = backendInteraction, indication = null) { onFirebaseConfigClick() }
                             .testTag("backend_status_badge")
                     ) {
                         Row(
@@ -196,6 +316,7 @@ fun AtlasTopBar(
                     }
 
                     // Admin Console Gate / Badge
+                    val adminInteraction = remember { MutableInteractionSource() }
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = if (admin != null) AtlasCardSurface else AtlasCardSurface.copy(alpha = 0.6f),
@@ -204,7 +325,8 @@ fun AtlasTopBar(
                             if (admin != null) AtlasGold else AtlasSurfaceBorder
                         ),
                         modifier = Modifier
-                            .clickable { onAdminClick() }
+                            .atlasFocusRing(adminInteraction, RoundedCornerShape(16.dp))
+                            .clickable(interactionSource = adminInteraction, indication = null) { onAdminClick() }
                             .testTag("admin_portal_chip")
                     ) {
                         Row(
@@ -228,10 +350,13 @@ fun AtlasTopBar(
                     }
 
                     // Distribution / APK Center
+                    val distributionInteraction = remember { MutableInteractionSource() }
                     IconButton(
                         onClick = onDistributionClick,
+                        interactionSource = distributionInteraction,
                         modifier = Modifier
                             .size(36.dp)
+                            .atlasFocusRing(distributionInteraction, CircleShape)
                             .testTag("distribution_button")
                     ) {
                         Icon(
@@ -243,10 +368,13 @@ fun AtlasTopBar(
                     }
 
                     // Global Search
+                    val searchInteraction = remember { MutableInteractionSource() }
                     IconButton(
                         onClick = onSearchClick,
+                        interactionSource = searchInteraction,
                         modifier = Modifier
                             .size(36.dp)
+                            .atlasFocusRing(searchInteraction, CircleShape)
                             .testTag("search_button")
                     ) {
                         Icon(
@@ -490,8 +618,11 @@ fun SectionHeader(
         }
 
         if (actionText != null && onActionClick != null) {
+            val actionInteraction = remember { MutableInteractionSource() }
             TextButton(
                 onClick = onActionClick,
+                interactionSource = actionInteraction,
+                modifier = Modifier.atlasFocusRing(actionInteraction, RoundedCornerShape(8.dp)),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
             ) {
                 Text(
@@ -511,6 +642,7 @@ fun SectionHeader(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ChannelCard(
     channel: LiveChannel,
@@ -520,37 +652,30 @@ fun ChannelCard(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
-    val isHovered by interactionSource.collectIsHoveredAsState()
 
-    val scale by animateFloatAsState(
-        targetValue = if (isFocused || isHovered) 1.02f else 1.0f,
-        label = "channelScale"
-    )
-
-    val borderColor by animateColorAsState(
-        targetValue = when {
-            isPlaying -> AtlasGold
-            isFocused -> AtlasGoldLight
-            isHovered -> AtlasViolet
-            else -> AtlasSurfaceBorder
-        },
-        label = "channelBorder"
-    )
-
+    // Un seul arrêt D-pad : combinedClickable porte focus + OK + appui long
+    // (favori). Aucune animation par carte (échelle/couleur) : bordure nette.
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .scale(scale)
-            .focusable(interactionSource = interactionSource)
-            .clickable(interactionSource = interactionSource, indication = null) { onSelect() }
+            .combinedClickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onSelect,
+                onLongClick = onFavoriteToggle
+            )
             .testTag("channel_card_${channel.id}"),
         shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(
-            containerColor = if (isPlaying) AtlasCardSurface else AtlasSurface
+            containerColor = if (isFocused || isPlaying) AtlasCardSurface else AtlasSurface
         ),
         border = androidx.compose.foundation.BorderStroke(
-            width = if (isPlaying || isFocused) 1.5.dp else 0.8.dp,
-            color = borderColor
+            width = if (isFocused) 2.5.dp else if (isPlaying) 1.5.dp else 0.8.dp,
+            color = when {
+                isFocused -> AtlasGold
+                isPlaying -> AtlasGoldLight
+                else -> AtlasSurfaceBorder
+            }
         )
     ) {
         Row(
@@ -559,10 +684,10 @@ fun ChannelCard(
                 .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Channel Number Badge
+            // Logo de chaîne (Coil) si disponible, sinon numéro
             Box(
                 modifier = Modifier
-                    .size(44.dp)
+                    .size(48.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(if (isPlaying) AtlasGold else AtlasCardSurface)
                     .border(
@@ -572,12 +697,23 @@ fun ChannelCard(
                     ),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = "${channel.number}",
-                    fontWeight = FontWeight.Black,
-                    fontSize = 15.sp,
-                    color = if (isPlaying) AtlasBlack else AtlasGold
-                )
+                val logoUrl = channel.logoUrl?.takeIf { it.isNotBlank() }
+                if (logoUrl != null) {
+                    AtlasRemoteImage(
+                        url = logoUrl,
+                        contentDescription = channel.name,
+                        modifier = Modifier.fillMaxSize(),
+                        decodeWidthPx = 144,
+                        decodeHeightPx = 144
+                    )
+                } else {
+                    Text(
+                        text = "${channel.number}",
+                        fontWeight = FontWeight.Black,
+                        fontSize = 15.sp,
+                        color = if (isPlaying) AtlasBlack else AtlasGold
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.width(14.dp))
@@ -626,12 +762,15 @@ fun ChannelCard(
                 )
             }
 
-            // Favorite Icon Button
-            IconButton(
-                onClick = onFavoriteToggle,
+            // Favori : non focusable au D-pad (appui long sur la carte),
+            // toucher direct conservé sur mobile.
+            Box(
                 modifier = Modifier
                     .size(42.dp)
-                    .testTag("fav_channel_${channel.id}")
+                    .focusProperties { canFocus = false }
+                    .clickable { onFavoriteToggle() }
+                    .testTag("fav_channel_${channel.id}"),
+                contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = if (channel.isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
@@ -652,11 +791,14 @@ fun GoldenButton(
     icon: ImageVector? = null,
     enabled: Boolean = true
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
     Button(
         onClick = onClick,
         enabled = enabled,
+        interactionSource = interactionSource,
         modifier = modifier
             .height(48.dp)
+            .atlasFocusRing(interactionSource)
             .testTag("golden_button"),
         colors = ButtonDefaults.buttonColors(
             containerColor = AtlasGold,
@@ -687,10 +829,13 @@ fun VioletButton(
     modifier: Modifier = Modifier,
     icon: ImageVector? = null
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
     Button(
         onClick = onClick,
+        interactionSource = interactionSource,
         modifier = modifier
             .height(48.dp)
+            .atlasFocusRing(interactionSource)
             .testTag("violet_button"),
         colors = ButtonDefaults.buttonColors(
             containerColor = AtlasViolet,
@@ -720,7 +865,7 @@ fun AdminLoginDialog(
     onDismiss: () -> Unit,
     onLogin: (String, String) -> Unit
 ) {
-    var email by remember { mutableStateOf("admin@atlaslion.tv") }
+    var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("••••••••") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
@@ -920,17 +1065,20 @@ fun CreateSubscriberDialog(
                 Text("Assign Subscription Plan:", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = AtlasGold)
 
                 packages.forEach { pkg ->
+                    val pkgInteraction = remember { MutableInteractionSource() }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { selectedPackageId = pkg.id }
+                            .clip(RoundedCornerShape(8.dp))
+                            .atlasFocusRing(pkgInteraction, RoundedCornerShape(8.dp))
+                            .clickable(interactionSource = pkgInteraction, indication = null) { selectedPackageId = pkg.id }
                             .padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         RadioButton(
                             selected = (pkg.id == selectedPackageId),
-                            onClick = { selectedPackageId = pkg.id },
+                            onClick = null,
                             colors = RadioButtonDefaults.colors(selectedColor = AtlasGold)
                         )
                         Column {

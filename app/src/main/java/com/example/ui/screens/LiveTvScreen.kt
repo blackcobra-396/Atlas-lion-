@@ -1,20 +1,20 @@
 package com.example.ui.screens
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
-import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -25,11 +25,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -87,6 +91,28 @@ fun LiveTvScreen(
         else base.filter { it.name.contains(channelSearchQuery, ignoreCase = true) }
     }
 
+    // Focus initial D-pad : première chaîne, une seule fois quand le contenu arrive
+    val firstChannelFocusRequester = remember { FocusRequester() }
+    var initialFocusDone by remember { mutableStateOf(false) }
+    LaunchedEffect(displayedChannels.firstOrNull()?.id, isFullscreen) {
+        if (isFullscreen) {
+            // Au retour du plein écran, refocaliser la première chaîne
+            initialFocusDone = false
+        } else if (!initialFocusDone && displayedChannels.isNotEmpty()) {
+            if (runCatching { firstChannelFocusRequester.requestFocus() }.getOrDefault(false)) {
+                initialFocusDone = true
+            }
+        }
+    }
+    val focusManager = LocalFocusManager.current
+    val channelSearchFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(isChannelSearchVisible) {
+        // Ouverture volontaire via l'icône recherche : focus direct au champ
+        if (isChannelSearchVisible) {
+            runCatching { channelSearchFocusRequester.requestFocus() }
+        }
+    }
+
     // Fullscreen Playback mode
     if (isFullscreen && activeChannel != null) {
         AtlasVideoPlayer(
@@ -135,9 +161,11 @@ fun LiveTvScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(if (isWide) 8.dp else 2.dp)
                     ) {
+                        val backInteraction = remember { MutableInteractionSource() }
                         IconButton(
                             onClick = { onBackClick?.invoke() },
-                            modifier = Modifier.size(38.dp)
+                            interactionSource = backInteraction,
+                            modifier = Modifier.size(38.dp).atlasFocusRing(backInteraction, androidx.compose.foundation.shape.CircleShape)
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.ArrowBack,
@@ -153,9 +181,11 @@ fun LiveTvScreen(
                         )
 
                         if (isWide) {
+                            val closeInteraction = remember { MutableInteractionSource() }
                             IconButton(
                                 onClick = { onBackClick?.invoke() },
-                                modifier = Modifier.size(38.dp)
+                                interactionSource = closeInteraction,
+                                modifier = Modifier.size(38.dp).atlasFocusRing(closeInteraction, androidx.compose.foundation.shape.CircleShape)
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Close,
@@ -186,9 +216,11 @@ fun LiveTvScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
+                        val searchToggleInteraction = remember { MutableInteractionSource() }
                         IconButton(
                             onClick = { isChannelSearchVisible = !isChannelSearchVisible },
-                            modifier = Modifier.size(38.dp)
+                            interactionSource = searchToggleInteraction,
+                            modifier = Modifier.size(38.dp).atlasFocusRing(searchToggleInteraction, androidx.compose.foundation.shape.CircleShape)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Search,
@@ -198,13 +230,15 @@ fun LiveTvScreen(
                             )
                         }
 
+                        val optionsInteraction = remember { MutableInteractionSource() }
                         IconButton(
                             onClick = {
                                 if (activeChannel != null) {
                                     isFullscreen = true
                                 }
                             },
-                            modifier = Modifier.size(38.dp)
+                            interactionSource = optionsInteraction,
+                            modifier = Modifier.size(38.dp).atlasFocusRing(optionsInteraction, androidx.compose.foundation.shape.CircleShape)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.MoreVert,
@@ -246,10 +280,21 @@ fun LiveTvScreen(
                                 unfocusedIndicatorColor = Color.Transparent
                             ),
                             singleLine = true,
-                            modifier = Modifier.weight(1f)
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(
+                                onSearch = { focusManager.moveFocus(FocusDirection.Down) }
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(channelSearchFocusRequester)
                         )
                         if (channelSearchQuery.isNotEmpty()) {
-                            IconButton(onClick = { channelSearchQuery = "" }, modifier = Modifier.size(28.dp)) {
+                            IconButton(
+                                onClick = { channelSearchQuery = "" },
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .focusProperties { canFocus = false }
+                            ) {
                                 Icon(Icons.Default.Clear, contentDescription = "Clear", tint = AtlasTextSecondary, modifier = Modifier.size(16.dp))
                             }
                         }
@@ -271,14 +316,18 @@ fun LiveTvScreen(
                         .background(Color(0xFF0B0A12))
                         .border(width = 0.6.dp, color = AtlasSurfaceBorder)
                 ) {
-                    // Category Search Field
+                    // Category Search Field (focusable seulement volontairement)
+                    AtlasSearchFieldGate(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(8.dp),
+                        shape = RoundedCornerShape(6.dp)
+                    ) { fieldModifier ->
                     Surface(
                         color = Color(0xFF141220),
                         shape = RoundedCornerShape(6.dp),
                         border = androidx.compose.foundation.BorderStroke(0.7.dp, AtlasSurfaceBorder),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(8.dp)
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
@@ -312,9 +361,14 @@ fun LiveTvScreen(
                                     unfocusedIndicatorColor = Color.Transparent
                                 ),
                                 singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(
+                                    onSearch = { focusManager.moveFocus(FocusDirection.Down) }
+                                ),
+                                modifier = fieldModifier.fillMaxWidth()
                             )
                         }
+                    }
                     }
 
                     // Vertical List of Categories
@@ -325,7 +379,7 @@ fun LiveTvScreen(
                         verticalArrangement = Arrangement.spacedBy(3.dp),
                         contentPadding = PaddingValues(bottom = 20.dp)
                     ) {
-                        items(filteredCategoryList) { category ->
+                        items(filteredCategoryList, key = { it }) { category ->
                             val isSelected = category.equals(selectedCategory, ignoreCase = true)
                             val count = categoryCounts[category] ?: 0
 
@@ -336,8 +390,8 @@ fun LiveTvScreen(
                                 shape = RoundedCornerShape(6.dp),
                                 color = Color.Transparent,
                                 border = when {
+                                    isFocused -> androidx.compose.foundation.BorderStroke(2.5.dp, AtlasGold)
                                     isSelected -> androidx.compose.foundation.BorderStroke(1.dp, AtlasGold.copy(alpha = 0.75f))
-                                    isFocused -> androidx.compose.foundation.BorderStroke(1.dp, AtlasGold)
                                     else -> null
                                 },
                                 modifier = Modifier
@@ -346,12 +400,11 @@ fun LiveTvScreen(
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(
                                         when {
-                                            isSelected -> Brush.horizontalGradient(listOf(AtlasViolet, AtlasVioletDark))
-                                            isFocused -> Brush.horizontalGradient(listOf(AtlasCardSurface, AtlasSurface))
-                                            else -> Brush.horizontalGradient(listOf(Color.Transparent, Color.Transparent))
+                                            isSelected -> AtlasVioletDark
+                                            isFocused -> AtlasCardSurface
+                                            else -> Color.Transparent
                                         }
                                     )
-                                    .focusable(interactionSource = interactionSource)
                                     .clickable(interactionSource = interactionSource, indication = null) {
                                         selectedCategory = category
                                     }
@@ -415,9 +468,15 @@ fun LiveTvScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                             contentPadding = PaddingValues(bottom = 60.dp)
                         ) {
-                            items(displayedChannels) { channel ->
-                                SmartersChannelCard(
+                            gridItemsIndexed(
+                                displayedChannels,
+                                key = { index, channel -> "${channel.id}-$index" }
+                            ) { index, channel ->
+                                AtlasChannelTile(
                                     channel = channel,
+                                    modifier = if (index == 0) {
+                                        Modifier.focusRequester(firstChannelFocusRequester)
+                                    } else Modifier,
                                     isPlaying = activeChannel?.id == channel.id,
                                     onSelect = {
                                         onChannelSelect(channel)
@@ -435,10 +494,12 @@ fun LiveTvScreen(
 }
 
 /**
- * Smarters-inspired Channel Card in ATLAS LION Black / Violet / Gold luxury palette.
+ * Tuile chaîne ATLAS LION (noir / violet / or) : logo Coil, un seul arrêt
+ * D-pad, appui long = favori, focus net sans animation.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun SmartersChannelCard(
+fun AtlasChannelTile(
     channel: LiveChannel,
     isPlaying: Boolean,
     onSelect: () -> Unit,
@@ -447,30 +508,29 @@ fun SmartersChannelCard(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
-    val isHovered by interactionSource.collectIsHoveredAsState()
-    val scale by animateFloatAsState(targetValue = if (isFocused || isHovered) 1.05f else 1.0f, label = "channelScale")
-    val borderColor by animateColorAsState(
-        targetValue = when {
-            isFocused -> AtlasGold
-            isPlaying -> AtlasGoldLight
-            isHovered -> AtlasViolet
-            else -> AtlasSurfaceBorder
-        },
-        label = "channelBorder"
-    )
 
     Card(
         modifier = modifier
             .aspectRatio(1.15f)
-            .scale(scale)
-            .focusable(interactionSource = interactionSource)
-            .clickable(interactionSource = interactionSource, indication = null) { onSelect() }
+            .combinedClickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onSelect,
+                onLongClick = onFavoriteToggle
+            )
             .testTag("channel_card_${channel.id}"),
         shape = RoundedCornerShape(10.dp),
         colors = CardDefaults.cardColors(
             containerColor = if (isFocused || isPlaying) Color(0xFF1D182B) else Color(0xFF12111A)
         ),
-        border = androidx.compose.foundation.BorderStroke(if (isFocused || isPlaying) 1.8.dp else 0.8.dp, borderColor)
+        border = androidx.compose.foundation.BorderStroke(
+            width = if (isFocused) 2.5.dp else if (isPlaying) 1.8.dp else 0.8.dp,
+            color = when {
+                isFocused -> AtlasGold
+                isPlaying -> AtlasGoldLight
+                else -> AtlasSurfaceBorder
+            }
+        )
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             // Center Logo / Channel Icon
@@ -483,22 +543,29 @@ fun SmartersChannelCard(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(46.dp)
+                        .size(56.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color(0xFF261E3B), Color(0xFF161322))
-                            )
-                        )
+                        .background(Color(0xFF1B1628))
                         .border(0.6.dp, AtlasViolet.copy(alpha = 0.45f), RoundedCornerShape(10.dp)),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Tv,
-                        contentDescription = channel.name,
-                        tint = if (isPlaying || isFocused) AtlasGold else Color.White,
-                        modifier = Modifier.size(26.dp)
-                    )
+                    val logoUrl = channel.logoUrl?.takeIf { it.isNotBlank() }
+                    if (logoUrl != null) {
+                        AtlasRemoteImage(
+                            url = logoUrl,
+                            contentDescription = channel.name,
+                            modifier = Modifier.fillMaxSize(),
+                            decodeWidthPx = 168,
+                            decodeHeightPx = 168
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Tv,
+                            contentDescription = channel.name,
+                            tint = if (isPlaying || isFocused) AtlasGold else Color.White,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
                 }
             }
 
@@ -528,10 +595,13 @@ fun SmartersChannelCard(
                     Spacer(modifier = Modifier.width(1.dp))
                 }
 
-                // Favorite Icon
-                IconButton(
-                    onClick = onFavoriteToggle,
-                    modifier = Modifier.size(24.dp)
+                // Favori : non focusable au D-pad (appui long sur la tuile)
+                Box(
+                    modifier = Modifier
+                        .size(24.dp)
+                        .focusProperties { canFocus = false }
+                        .clickable { onFavoriteToggle() },
+                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = if (channel.isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,

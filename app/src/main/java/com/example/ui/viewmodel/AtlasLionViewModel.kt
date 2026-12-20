@@ -6,6 +6,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.AtlasLionRepository
 import com.example.data.XtreamPreferencesManager
 import com.example.model.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
@@ -58,36 +60,114 @@ class AtlasLionViewModel(
     val xtreamAccountInfo = repository.xtreamAccountInfo
     val isXtreamAuthenticated = repository.isXtreamAuthenticated
 
+    // Categories are published before content (progressive catalog), so the
+    // UI can render category lists without waiting for the full catalog.
+    val liveCategories = repository.liveCategories
+    val vodCategories = repository.vodCategories
+    val seriesCategories = repository.seriesCategories
+    val isCatalogLoading = repository.isCatalogLoading
+    val loadingCategoryKeys = repository.loadingCategoryKeys
+    val loadedCategoryKeys = repository.loadedCategoryKeys
+    val catalogLastUpdatedAtMs = repository.catalogLastUpdatedAtMs
+
+    val liveCategoryNames: StateFlow<List<String>> = liveCategories
+        .map { categories -> categories.map { it.categoryName }.distinct() }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val movieCategoryNames: StateFlow<List<String>> = vodCategories
+        .map { categories -> categories.map { it.categoryName }.distinct() }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val seriesCategoryNames: StateFlow<List<String>> = seriesCategories
+        .map { categories -> categories.map { it.categoryName }.distinct() }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    // Targeted collection: unrelated uiState changes (modals, playback…)
+    // never retrigger filtering; only distinct category/query changes do.
+    private val selectedCategoryFlow: Flow<String> =
+        _uiState.map { it.selectedCategory }.distinctUntilChanged()
+
+    @OptIn(FlowPreview::class)
+    private val debouncedSearchQueryFlow: Flow<String> =
+        _uiState.map { it.searchQuery.trim() }
+            .distinctUntilChanged()
+            .debounce { query -> if (query.isBlank()) 0L else SEARCH_DEBOUNCE_MS }
+
     val filteredChannels: StateFlow<List<LiveChannel>> = combine(
         channels,
-        _uiState.map { it.selectedCategory },
-        _uiState.map { it.searchQuery }
+        selectedCategoryFlow,
+        debouncedSearchQueryFlow
     ) { channelList, category, query ->
         channelList.filter { channel ->
             val matchesCategory = (category == "All" || channel.category.equals(category, ignoreCase = true))
-            val matchesQuery = query.isBlank() || channel.name.contains(query, ignoreCase = true) || channel.currentProgram.contains(query, ignoreCase = true)
+            val matchesQuery = query.isBlank() ||
+                channel.name.contains(query, ignoreCase = true) ||
+                channel.category.contains(query, ignoreCase = true) ||
+                channel.currentProgram.contains(query, ignoreCase = true)
             matchesCategory && matchesQuery
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val filteredMovies: StateFlow<List<VodItem>> = combine(
         vodItems,
-        _uiState.map { it.searchQuery }
+        debouncedSearchQueryFlow
     ) { items, query ->
-        items.filter { it.type == MediaType.MOVIE && (query.isBlank() || it.title.contains(query, ignoreCase = true) || it.category.contains(query, ignoreCase = true)) }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        items.filter {
+            it.type == MediaType.MOVIE &&
+                (query.isBlank() || it.title.contains(query, ignoreCase = true) || it.category.contains(query, ignoreCase = true))
+        }
+    }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val filteredSeries: StateFlow<List<VodItem>> = combine(
         vodItems,
-        _uiState.map { it.searchQuery }
+        debouncedSearchQueryFlow
     ) { items, query ->
-        items.filter { it.type == MediaType.SERIES && (query.isBlank() || it.title.contains(query, ignoreCase = true) || it.category.contains(query, ignoreCase = true)) }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        items.filter {
+            it.type == MediaType.SERIES &&
+                (query.isBlank() || it.title.contains(query, ignoreCase = true) || it.category.contains(query, ignoreCase = true))
+        }
+    }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     init {
+        // Catalog starts empty (no demo content): pick the first channel as
+        // soon as the progressive load publishes one.
         viewModelScope.launch {
-            val initial = channels.value.firstOrNull()
-            _uiState.update { it.copy(activePlayingChannel = initial) }
+            val initial = channels.first { it.isNotEmpty() }.firstOrNull()
+            _uiState.update { state ->
+                if (state.activePlayingChannel == null) {
+                    state.copy(activePlayingChannel = initial)
+                } else {
+                    state
+                }
+            }
+        }
+    }
+
+    /** Keeps the preview channel valid after login/refresh (catalog may have changed). */
+    private fun reconcileActiveChannel() {
+        val current = _uiState.value.activePlayingChannel
+        val replacement = when {
+            current == null -> channels.value.firstOrNull()
+            channels.value.none { it.id == current.id } -> channels.value.firstOrNull()
+            else -> channels.value.first { it.id == current.id }
+        }
+        if (replacement != current) {
+            _uiState.update { it.copy(activePlayingChannel = replacement) }
         }
     }
 
@@ -126,14 +206,24 @@ class AtlasLionViewModel(
                 onResult(true, null)
             },
             onFailure = { error ->
+                _uiState.update { it.copy(statusMessage = error.message) }
                 onResult(false, error.message)
             }
         )
     }
 
     fun logoutSubscriber() {
+        // Delegates to Xtream logout when a session is active (clears catalog).
         repository.logoutSubscriber()
-        _uiState.update { it.copy(statusMessage = "Logged out successfully") }
+        _uiState.update {
+            it.copy(
+                activePlayingChannel = null,
+                activePlayingVod = null,
+                selectedSeriesItem = null,
+                selectedSeriesDetails = null,
+                statusMessage = "Logged out successfully"
+            )
+        }
     }
 
     // ==========================================
@@ -154,6 +244,7 @@ class AtlasLionViewModel(
                 onResult(true, null)
             },
             onFailure = { error ->
+                _uiState.update { it.copy(statusMessage = error.message) }
                 onResult(false, error.message)
             }
         )
@@ -181,6 +272,7 @@ class AtlasLionViewModel(
                 onResult(true, null)
             },
             onFailure = { err ->
+                _uiState.update { it.copy(statusMessage = err.message) }
                 onResult(false, err.message)
             }
         )
@@ -209,9 +301,10 @@ class AtlasLionViewModel(
 
     fun sendPasswordReset(email: String) {
         val res = repository.sendPasswordReset(email)
-        res.onSuccess { msg ->
-            _uiState.update { it.copy(statusMessage = msg) }
-        }
+        res.fold(
+            onSuccess = { msg -> _uiState.update { it.copy(statusMessage = msg) } },
+            onFailure = { err -> _uiState.update { it.copy(statusMessage = err.message) } }
+        )
     }
 
     // ==========================================
@@ -220,6 +313,29 @@ class AtlasLionViewModel(
 
     fun setCategory(category: String) {
         _uiState.update { it.copy(selectedCategory = category) }
+        if (category != "All" && isXtreamAuthenticated.value) {
+            // Targeted load: make sure this live category's content is present
+            // (repository short-circuits when it is already loaded and fresh).
+            liveCategories.value
+                .firstOrNull { it.categoryName.equals(category, ignoreCase = true) }
+                ?.let { loadXtreamCategory(MediaType.LIVE_TV, it.categoryId) }
+        }
+    }
+
+    /**
+     * Loads a single Xtream category's content on demand (progressive
+     * catalog). Safe to call repeatedly: fresh, already-loaded categories
+     * are served from the repository cache without a network request.
+     */
+    fun loadXtreamCategory(mediaType: MediaType, categoryId: String, forceRefresh: Boolean = false) {
+        viewModelScope.launch {
+            repository.loadXtreamCategoryContent(mediaType, categoryId, forceRefresh)
+                .onFailure { error ->
+                    _uiState.update {
+                        it.copy(statusMessage = "Échec du chargement de la catégorie : ${error.message}")
+                    }
+                }
+        }
     }
 
     fun updateSearchQuery(query: String) {
@@ -283,6 +399,7 @@ class AtlasLionViewModel(
                 viewModelScope.launch {
                     _uiState.update { it.copy(isXtreamLoading = true) }
                     val result = repository.loginXtream(saved)
+                    if (result.isSuccess) reconcileActiveChannel()
                     _uiState.update { state ->
                         state.copy(
                             isXtreamLoading = false,
@@ -299,6 +416,7 @@ class AtlasLionViewModel(
             _uiState.update { it.copy(isXtreamLoading = true, xtreamErrorMessage = null) }
             val result = repository.loginXtream(credentials)
             if (result.isSuccess) {
+                reconcileActiveChannel()
                 _uiState.update {
                     it.copy(
                         isXtreamLoading = false,
@@ -326,6 +444,12 @@ class AtlasLionViewModel(
         _uiState.update {
             it.copy(
                 currentRoute = AtlasRoute.XtreamLogin,
+                activePlayingChannel = null,
+                activePlayingVod = null,
+                selectedSeriesItem = null,
+                selectedSeriesDetails = null,
+                isSeriesDetailsLoading = false,
+                seriesErrorMessage = null,
                 statusMessage = "Session Xtream Codes fermée"
             )
         }
@@ -354,7 +478,13 @@ class AtlasLionViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(isCatalogRefreshing = true) }
             try {
-                repository.refreshXtreamCatalog()
+                val refreshResult = repository.refreshXtreamCatalog()
+                refreshResult.onFailure { error ->
+                    _uiState.update {
+                        it.copy(statusMessage = "Échec de la mise à jour du catalogue : ${error.message}")
+                    }
+                }
+                reconcileActiveChannel()
                 val selectedSeries = _uiState.value.selectedSeriesItem
                 if (selectedSeries != null) {
                     val refreshedSeries = repository.vodItems.value.find { it.id == selectedSeries.id } ?: selectedSeries
@@ -471,10 +601,14 @@ class AtlasLionViewModel(
             duration = "${episode.durationMinutes} min",
             quality = StreamQuality.FHD_1080P,
             description = episode.description.ifBlank { series.description },
-            posterUrl = series.posterUrl,
+            posterUrl = episode.posterUrl ?: series.posterUrl,
             streamUrl = episode.streamUrl
         )
         playVod(vodEpisode)
+    }
+
+    companion object {
+        const val SEARCH_DEBOUNCE_MS: Long = 250L
     }
 }
 
