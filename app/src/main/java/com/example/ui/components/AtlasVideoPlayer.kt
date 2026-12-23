@@ -20,6 +20,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -40,6 +42,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
@@ -189,6 +197,58 @@ fun AtlasVideoPlayer(
     }
     val channelListState = rememberLazyListState()
 
+    // --- Télécommande / D-pad ---------------------------------------------
+    // Le focus doit toujours être quelque part de connu : le bouton
+    // lecture/pause quand les contrôles sont affichés, la racine du lecteur
+    // quand ils sont masqués. Sans ça, OK et les flèches tombent dans le
+    // vide (surface vidéo ou zone plein écran) et rien ne répond.
+    val playerRootFocusRequester = remember { FocusRequester() }
+    val playPauseFocusRequester = remember { FocusRequester() }
+    val channelListButtonFocusRequester = remember { FocusRequester() }
+    val channelListFocusRequester = remember { FocusRequester() }
+    val castCloseFocusRequester = remember { FocusRequester() }
+    val lockButtonFocusRequester = remember { FocusRequester() }
+    var focusedControl by remember { mutableStateOf<String?>(null) }
+    var seekIndicator by remember { mutableStateOf<String?>(null) }
+
+    fun togglePlayPause() {
+        when {
+            exoPlayer.playbackState == Player.STATE_ENDED -> {
+                AtlasPlayerHolder.desiredPlayWhenReady = true
+                exoPlayer.seekTo(0L)
+                exoPlayer.play()
+            }
+            exoPlayer.playWhenReady -> {
+                AtlasPlayerHolder.desiredPlayWhenReady = false
+                exoPlayer.pause()
+            }
+            else -> {
+                AtlasPlayerHolder.desiredPlayWhenReady = true
+                exoPlayer.play()
+            }
+        }
+        areControlsVisible = true
+    }
+
+    fun seekBy(deltaMs: Long) {
+        if (isLive) return
+        val duration = exoPlayer.duration.takeIf { it > 0L } ?: totalDurationMs
+        val target = (exoPlayer.currentPosition + deltaMs)
+            .coerceAtLeast(0L)
+            .let { if (duration > 0L) it.coerceAtMost(duration) else it }
+        exoPlayer.seekTo(target)
+        currentPositionMs = target
+        seekIndicator = if (deltaMs < 0L) "-10 s" else "+10 s"
+        areControlsVisible = true
+    }
+
+    fun focusPlayPause() {
+        coroutineScope.launch {
+            delay(60)
+            runCatching { playPauseFocusRequester.requestFocus() }
+        }
+    }
+
     fun showGestureIndicator(kind: String, value: Float) {
         gestureIndicator = kind
         gestureIndicatorValue = value.coerceIn(0f, 1f)
@@ -257,6 +317,13 @@ fun AtlasVideoPlayer(
         if (gestureIndicator != null) {
             delay(900)
             gestureIndicator = null
+        }
+    }
+
+    LaunchedEffect(seekIndicator) {
+        if (seekIndicator != null) {
+            delay(900)
+            seekIndicator = null
         }
     }
 
@@ -604,13 +671,36 @@ fun AtlasVideoPlayer(
     BackHandler(enabled = showTrackMenu) {
         closeTrackMenu()
     }
-    BackHandler(enabled = showChannelList) { showChannelList = false }
-    BackHandler(enabled = showCastInfo) { showCastInfo = false }
+    BackHandler(enabled = showChannelList) {
+        showChannelList = false
+        coroutineScope.launch {
+            delay(60)
+            runCatching { channelListButtonFocusRequester.requestFocus() }
+        }
+    }
+    BackHandler(enabled = showCastInfo) {
+        showCastInfo = false
+        focusPlayPause()
+    }
     // Verrouillé : Retour (télécommande) déverrouille, seul geste accepté.
     BackHandler(enabled = isLocked) {
         isLocked = false
         lockHintVisible = false
         areControlsVisible = true
+        focusPlayPause()
+    }
+    // Focus initial : cadenas quand verrouillé, bouton Fermer du panneau Cast.
+    LaunchedEffect(isLocked) {
+        if (isLocked) {
+            delay(60)
+            runCatching { lockButtonFocusRequester.requestFocus() }
+        }
+    }
+    LaunchedEffect(showCastInfo) {
+        if (showCastInfo) {
+            delay(60)
+            runCatching { castCloseFocusRequester.requestFocus() }
+        }
     }
 
     // Focus initial du menu sur la piste audio active (ou la première).
@@ -621,15 +711,109 @@ fun AtlasVideoPlayer(
         }
     }
 
+    // Focus initial sur lecture/pause à l'entrée en plein écran, et retour
+    // du focus à la racine quand les contrôles se masquent : les touches de
+    // la télécommande sont alors captées par onPreviewKeyEvent ci-dessous
+    // au lieu d'être perdues avec les boutons disparus.
+    LaunchedEffect(isFullscreen) {
+        if (isFullscreen) focusPlayPause()
+    }
+    LaunchedEffect(areControlsVisible, isFullscreen) {
+        if (isFullscreen && !areControlsVisible && !showTrackMenu && !showChannelList) {
+            delay(80)
+            runCatching { playerRootFocusRequester.requestFocus() }
+        }
+    }
+
     Box(
         modifier = modifier
             .background(Color.Black)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) {
-                if (!isLocked && !showChannelList && !showTrackMenu) {
-                    areControlsVisible = !areControlsVisible
+            .focusRequester(playerRootFocusRequester)
+            .onFocusChanged { if (it.isFocused) focusedControl = "root" }
+            .onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                val overlayOpen = showTrackMenu || showChannelList || showCastInfo
+                when (event.key) {
+                    Key.MediaPlayPause -> {
+                        if (!isLocked && !overlayOpen) togglePlayPause()
+                        true
+                    }
+                    Key.MediaPlay -> {
+                        if (!isLocked && !overlayOpen && !exoPlayer.playWhenReady) togglePlayPause()
+                        true
+                    }
+                    Key.MediaPause -> {
+                        if (!isLocked && !overlayOpen && exoPlayer.playWhenReady) togglePlayPause()
+                        true
+                    }
+                    Key.MediaRewind, Key.MediaSkipBackward -> {
+                        if (!isLocked && !overlayOpen) seekBy(-10_000L)
+                        true
+                    }
+                    Key.MediaFastForward, Key.MediaSkipForward -> {
+                        if (!isLocked && !overlayOpen) seekBy(10_000L)
+                        true
+                    }
+                    Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> when {
+                        isLocked -> {
+                            isLocked = false
+                            lockHintVisible = false
+                            areControlsVisible = true
+                            focusPlayPause()
+                            true
+                        }
+                        overlayOpen -> false // OK active l'option focalisée du menu
+                        !areControlsVisible -> {
+                            togglePlayPause()
+                            focusPlayPause()
+                            true
+                        }
+                        focusedControl == null || focusedControl == "root" ||
+                            focusedControl == "playPause" -> {
+                            togglePlayPause()
+                            true
+                        }
+                        else -> false // OK active le bouton focalisé (sous-titres, etc.)
+                    }
+                    Key.DirectionLeft, Key.DirectionRight -> {
+                        val delta = if (event.key == Key.DirectionLeft) -10_000L else 10_000L
+                        when {
+                            isLocked || overlayOpen -> false
+                            !areControlsVisible -> {
+                                areControlsVisible = true
+                                if (!isLive) seekBy(delta)
+                                focusPlayPause()
+                                true
+                            }
+                            !isLive && (focusedControl == null || focusedControl == "root" ||
+                                focusedControl == "playPause" || focusedControl == "replay" ||
+                                focusedControl == "forward" || focusedControl == "slider") -> {
+                                seekBy(delta)
+                                true
+                            }
+                            else -> false // déplacement du focus entre boutons
+                        }
+                    }
+                    Key.DirectionUp, Key.DirectionDown -> when {
+                        isLocked || overlayOpen -> false
+                        !areControlsVisible -> {
+                            areControlsVisible = true
+                            focusPlayPause()
+                            true
+                        }
+                        else -> false // navigation D-pad entre les rangées de boutons
+                    }
+                    else -> false
+                }
+            }
+            .focusable()
+            // Tactile uniquement, NON focusable : une zone plein écran
+            // cliquable captait le focus D-pad et piégeait la télécommande.
+            .pointerInput(isLocked, showChannelList, showTrackMenu) {
+                detectTapGestures {
+                    if (!isLocked && !showChannelList && !showTrackMenu) {
+                        areControlsVisible = !areControlsVisible
+                    }
                 }
             }
             .testTag("atlas_video_player")
@@ -645,6 +829,11 @@ fun AtlasVideoPlayer(
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
                     resizeMode = playerResizeMode
+                    // La surface vidéo ne doit jamais prendre le focus
+                    // télécommande : les contrôles Compose le gardent.
+                    isFocusable = false
+                    isFocusableInTouchMode = false
+                    descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
                     setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
                     // Garde la dernière image pendant un reset/reconnexion
                     // plutôt qu'un écran noir.
@@ -820,6 +1009,24 @@ fun AtlasVideoPlayer(
             }
         }
 
+        // Retour visuel du saut -10 s / +10 s (télécommande et boutons).
+        seekIndicator?.let { label ->
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color.Black.copy(alpha = 0.78f),
+                border = androidx.compose.foundation.BorderStroke(0.8.dp, AtlasSurfaceBorder),
+                modifier = Modifier.align(Alignment.Center)
+            ) {
+                Text(
+                    text = label,
+                    color = AtlasGold,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 22.dp, vertical = 14.dp)
+                )
+            }
+        }
+
         // Animated HUD Controls (Top Bar, Center Play/Pause, Bottom Bar)
         AnimatedVisibility(
             visible = areControlsVisible && playerError == null && !isLocked,
@@ -857,6 +1064,7 @@ fun AtlasVideoPlayer(
                             PlayerIconButton(
                                 icon = Icons.Default.ArrowBack,
                                 contentDescription = "Retour",
+                                onFocusChanged = { if (it) focusedControl = "back" },
                                 onClick = {
                                     if (isFullscreen && onFullscreenToggle != null) {
                                         onFullscreenToggle()
@@ -916,6 +1124,7 @@ fun AtlasVideoPlayer(
                             PlayerIconButton(
                                 icon = Icons.Default.Cast,
                                 contentDescription = "Cast",
+                                onFocusChanged = { if (it) focusedControl = "cast" },
                                 onClick = {
                                     areControlsVisible = true
                                     showCastInfo = true
@@ -924,6 +1133,7 @@ fun AtlasVideoPlayer(
                             PlayerIconButton(
                                 icon = Icons.Default.LockOpen,
                                 contentDescription = "Verrouiller l'écran",
+                                onFocusChanged = { if (it) focusedControl = "lock" },
                                 onClick = {
                                     isLocked = true
                                     lockHintVisible = false
@@ -938,6 +1148,7 @@ fun AtlasVideoPlayer(
                             icon = Icons.Default.Subtitles,
                             contentDescription = "Langues et sous-titres",
                             focusRequester = trackButtonFocusRequester,
+                            onFocusChanged = { if (it) focusedControl = "subtitles" },
                             onClick = {
                                 if (showTrackMenu) {
                                     closeTrackMenu()
@@ -952,6 +1163,7 @@ fun AtlasVideoPlayer(
                             PlayerIconButton(
                                 icon = if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
                                 contentDescription = if (isFullscreen) "Quitter plein écran" else "Plein écran",
+                                onFocusChanged = { if (it) focusedControl = "fullscreen" },
                                 onClick = onFullscreenToggle
                             )
                         }
@@ -969,9 +1181,8 @@ fun AtlasVideoPlayer(
                             icon = Icons.Default.Replay10,
                             contentDescription = "-10 secondes",
                             size = 46.dp,
-                            onClick = {
-                                exoPlayer.seekBack()
-                            }
+                            onFocusChanged = { if (it) focusedControl = "replay" },
+                            onClick = { seekBy(-10_000L) }
                         )
                     }
 
@@ -982,6 +1193,8 @@ fun AtlasVideoPlayer(
                     Box(
                         modifier = Modifier
                             .size(62.dp)
+                            .focusRequester(playPauseFocusRequester)
+                            .onFocusChanged { if (it.isFocused) focusedControl = "playPause" }
                             .clip(CircleShape)
                             .background(AtlasGold)
                             .border(
@@ -992,23 +1205,7 @@ fun AtlasVideoPlayer(
                             .clickable(
                                 interactionSource = focusInteractionSource,
                                 indication = null
-                            ) {
-                                when {
-                                    exoPlayer.playbackState == Player.STATE_ENDED -> {
-                                        AtlasPlayerHolder.desiredPlayWhenReady = true
-                                        exoPlayer.seekTo(0L)
-                                        exoPlayer.play()
-                                    }
-                                    exoPlayer.playWhenReady -> {
-                                        AtlasPlayerHolder.desiredPlayWhenReady = false
-                                        exoPlayer.pause()
-                                    }
-                                    else -> {
-                                        AtlasPlayerHolder.desiredPlayWhenReady = true
-                                        exoPlayer.play()
-                                    }
-                                }
-                            }
+                            ) { togglePlayPause() }
                             .testTag("player_toggle_play_pause"),
                         contentAlignment = Alignment.Center
                     ) {
@@ -1025,9 +1222,8 @@ fun AtlasVideoPlayer(
                             icon = Icons.Default.Forward10,
                             contentDescription = "+10 secondes",
                             size = 46.dp,
-                            onClick = {
-                                exoPlayer.seekForward()
-                            }
+                            onFocusChanged = { if (it) focusedControl = "forward" },
+                            onClick = { seekBy(10_000L) }
                         )
                     }
                 }
@@ -1070,7 +1266,10 @@ fun AtlasVideoPlayer(
                                 activeTrackColor = AtlasGold,
                                 inactiveTrackColor = AtlasSurfaceBorder
                             ),
-                            modifier = Modifier.fillMaxWidth().height(26.dp)
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(26.dp)
+                                .onFocusChanged { if (it.isFocused) focusedControl = "slider" }
                         )
                     } else if (isLive) {
                         // Live Stream Indicator
@@ -1118,6 +1317,8 @@ fun AtlasVideoPlayer(
                                 PlayerTextButton(
                                     icon = Icons.Default.List,
                                     label = "Liste des chaînes",
+                                    focusRequester = channelListButtonFocusRequester,
+                                    onFocusChanged = { if (it) focusedControl = "channelList" },
                                     onClick = {
                                         areControlsVisible = true
                                         channelListForMulti = false
@@ -1129,6 +1330,7 @@ fun AtlasVideoPlayer(
                                 PlayerTextButton(
                                     icon = Icons.Default.Splitscreen,
                                     label = if (multiChannel == null) "Multi-écran" else "Changer 2e écran",
+                                    onFocusChanged = { if (it) focusedControl = "multi" },
                                     onClick = {
                                         areControlsVisible = true
                                         channelListForMulti = true
@@ -1139,6 +1341,7 @@ fun AtlasVideoPlayer(
                             PlayerTextButton(
                                 icon = Icons.Default.AspectRatio,
                                 label = "Format d'image : ${resizeModeLabel()}",
+                                onFocusChanged = { if (it) focusedControl = "format" },
                                 onClick = { cycleResizeMode() }
                             )
                         }
@@ -1171,10 +1374,7 @@ fun AtlasVideoPlayer(
                     .padding(top = 64.dp, end = 14.dp)
                     .widthIn(min = 240.dp, max = 320.dp)
                     .heightIn(max = 560.dp)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) { /* consomme les clics hors options */ }
+                    .pointerInput(Unit) { detectTapGestures { /* consomme les taps hors options, sans prendre le focus D-pad */ } }
                     .testTag("atlas_track_menu")
             ) {
                 Column(
@@ -1198,6 +1398,7 @@ fun AtlasVideoPlayer(
                             icon = Icons.Default.Close,
                             contentDescription = "Fermer le menu des langues",
                             size = 32.dp,
+                            onFocusChanged = { if (it) focusedControl = "trackClose" },
                             onClick = { closeTrackMenu() }
                         )
                     }
@@ -1272,6 +1473,8 @@ fun AtlasVideoPlayer(
             val currentIndex = channelList.indexOfFirst { it.isCurrent }.coerceAtLeast(0)
             LaunchedEffect(showChannelList) {
                 runCatching { channelListState.scrollToItem(currentIndex) }
+                delay(80)
+                runCatching { channelListFocusRequester.requestFocus() }
             }
             Surface(
                 shape = RoundedCornerShape(14.dp),
@@ -1282,10 +1485,7 @@ fun AtlasVideoPlayer(
                     .padding(start = 14.dp, top = 56.dp, bottom = 56.dp)
                     .widthIn(min = 260.dp, max = 360.dp)
                     .fillMaxHeight(0.92f)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) { /* consomme les clics hors lignes */ }
+                    .pointerInput(Unit) { detectTapGestures { /* consomme les taps hors lignes, sans prendre le focus D-pad */ } }
                     .testTag("atlas_channel_list_overlay")
             ) {
                 Column(modifier = Modifier.padding(12.dp)) {
@@ -1304,7 +1504,14 @@ fun AtlasVideoPlayer(
                             icon = Icons.Default.Close,
                             contentDescription = "Fermer la liste des chaînes",
                             size = 32.dp,
-                            onClick = { showChannelList = false }
+                            onFocusChanged = { if (it) focusedControl = "channelListClose" },
+                            onClick = {
+                                showChannelList = false
+                                coroutineScope.launch {
+                                    delay(60)
+                                    runCatching { channelListButtonFocusRequester.requestFocus() }
+                                }
+                            }
                         )
                     }
                     Spacer(modifier = Modifier.height(8.dp))
@@ -1313,14 +1520,19 @@ fun AtlasVideoPlayer(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        itemsIndexed(channelList, key = { _, ch -> ch.id }) { _, ch ->
+                        itemsIndexed(channelList, key = { _, ch -> ch.id }) { index, ch ->
                             TrackMenuItem(
                                 label = if (ch.number > 0) "${ch.number} - ${ch.name}" else ch.name,
                                 isSelected = ch.isCurrent,
-                                focusRequester = null,
+                                focusRequester = if (index == currentIndex) {
+                                    channelListFocusRequester
+                                } else {
+                                    null
+                                },
                                 onClick = {
                                     showChannelList = false
                                     areControlsVisible = true
+                                    focusPlayPause()
                                     if (channelListForMulti) {
                                         multiChannel = ch
                                         multiSoundOnSecond = false
@@ -1346,10 +1558,7 @@ fun AtlasVideoPlayer(
                     .align(Alignment.TopEnd)
                     .padding(top = 64.dp, end = 14.dp)
                     .widthIn(min = 250.dp, max = 330.dp)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) { /* consomme les clics */ }
+                    .pointerInput(Unit) { detectTapGestures { /* consomme les taps, sans prendre le focus D-pad */ } }
                     .testTag("atlas_cast_info")
             ) {
                 Column(
@@ -1371,7 +1580,12 @@ fun AtlasVideoPlayer(
                             icon = Icons.Default.Close,
                             contentDescription = "Fermer Cast",
                             size = 32.dp,
-                            onClick = { showCastInfo = false }
+                            focusRequester = castCloseFocusRequester,
+                            onFocusChanged = { if (it) focusedControl = "castClose" },
+                            onClick = {
+                                showCastInfo = false
+                                focusPlayPause()
+                            }
                         )
                     }
                     Text(
@@ -1420,6 +1634,7 @@ fun AtlasVideoPlayer(
                                 contentDescription = if (multiSoundOnSecond)
                                     "Son sur le 2e écran" else "Son sur l'écran principal",
                                 size = 34.dp,
+                                onFocusChanged = { if (it) focusedControl = "multiSound" },
                                 onClick = {
                                     multiSoundOnSecond = !multiSoundOnSecond
                                     exoPlayer.volume = if (multiSoundOnSecond) 0f else 1f
@@ -1429,6 +1644,7 @@ fun AtlasVideoPlayer(
                                 icon = Icons.Default.Close,
                                 contentDescription = "Fermer le multi-écran",
                                 size = 34.dp,
+                                onFocusChanged = { if (it) focusedControl = "multiClose" },
                                 onClick = {
                                     multiChannel = null
                                     multiSoundOnSecond = false
@@ -1464,10 +1680,9 @@ fun AtlasVideoPlayer(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) { lockHintVisible = true }
+                    .pointerInput(Unit) {
+                        detectTapGestures { lockHintVisible = true }
+                    }
                     .testTag("atlas_player_locked")
             ) {
                 Column(
@@ -1480,6 +1695,8 @@ fun AtlasVideoPlayer(
                     Box(
                         modifier = Modifier
                             .size(44.dp)
+                            .focusRequester(lockButtonFocusRequester)
+                            .onFocusChanged { if (it.isFocused) focusedControl = "locked" }
                             .clip(CircleShape)
                             .background(Color.Black.copy(alpha = 0.55f))
                             .border(
@@ -1495,6 +1712,7 @@ fun AtlasVideoPlayer(
                                     isLocked = false
                                     lockHintVisible = false
                                     areControlsVisible = true
+                                    focusPlayPause()
                                 }
                             ),
                         contentAlignment = Alignment.Center
@@ -1965,6 +2183,9 @@ private fun AtlasSecondScreenPlayer(
             PlayerView(ctx).apply {
                 player = secondPlayer
                 useController = false
+                isFocusable = false
+                isFocusableInTouchMode = false
+                descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
                 layoutParams = FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -1982,7 +2203,9 @@ private fun AtlasSecondScreenPlayer(
 private fun PlayerTextButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    focusRequester: FocusRequester? = null,
+    onFocusChanged: ((Boolean) -> Unit)? = null
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
@@ -1993,11 +2216,17 @@ private fun PlayerTextButton(
             if (isFocused) 2.dp else 0.8.dp,
             if (isFocused) Color.White else AtlasSurfaceBorder
         ),
-        modifier = Modifier.clickable(
-            interactionSource = interactionSource,
-            indication = null,
-            onClick = onClick
-        )
+        modifier = Modifier
+            .then(
+                if (focusRequester != null) Modifier.focusRequester(focusRequester)
+                else Modifier
+            )
+            .onFocusChanged { onFocusChanged?.invoke(it.isFocused) }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            )
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -2027,7 +2256,8 @@ private fun PlayerIconButton(
     contentDescription: String,
     onClick: () -> Unit,
     size: androidx.compose.ui.unit.Dp = 38.dp,
-    focusRequester: FocusRequester? = null
+    focusRequester: FocusRequester? = null,
+    onFocusChanged: ((Boolean) -> Unit)? = null
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
@@ -2046,6 +2276,7 @@ private fun PlayerIconButton(
                 if (focusRequester != null) Modifier.focusRequester(focusRequester)
                 else Modifier
             )
+            .onFocusChanged { onFocusChanged?.invoke(it.isFocused) }
             // Un seul interactionSource pour focus D-pad + clic tactile/OK.
             .clickable(
                 interactionSource = interactionSource,
