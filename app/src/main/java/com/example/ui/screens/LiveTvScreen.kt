@@ -115,6 +115,14 @@ fun LiveTvScreen(
 
     // Fullscreen Playback mode
     if (isFullscreen && activeChannel != null) {
+        // Liste des chaînes et multi-écran par-dessus la vidéo :
+        // dans la catégorie affichée si la chaîne active y est, sinon
+        // dans toute la liste de l'utilisateur.
+        val navChannels = if (displayedChannels.any { it.id == activeChannel.id }) {
+            displayedChannels
+        } else {
+            channels
+        }
         AtlasVideoPlayer(
             streamUrl = activeChannel.streamUrl,
             title = activeChannel.name,
@@ -125,6 +133,19 @@ fun LiveTvScreen(
             onFullscreenToggle = { isFullscreen = false },
             onBackClick = { isFullscreen = false },
             onError = onError,
+            channelList = navChannels.map { ch ->
+                AtlasPlayerChannel(
+                    id = ch.id,
+                    number = ch.number,
+                    name = ch.name,
+                    isCurrent = ch.id == activeChannel.id,
+                    streamUrl = ch.streamUrl
+                )
+            },
+            onChannelSelected = { channelId ->
+                navChannels.firstOrNull { it.id == channelId }
+                    ?.let { onChannelSelect(it) }
+            },
             modifier = Modifier.fillMaxSize()
         )
         return

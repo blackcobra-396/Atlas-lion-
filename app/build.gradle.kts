@@ -67,6 +67,51 @@ android {
     buildConfig = true
   }
   testOptions { unitTests { isIncludeAndroidResources = true } }
+  packaging {
+    resources {
+      // Plusieurs bibliothèques Kotlin Multiplatform embarquent le même
+      // fichier de liaison native : en garder un seul exemplaire.
+      excludes += "nativeMain/**"
+      excludes += "nonJvmMain/**"
+      excludes += "commonMain/**"
+      excludes += "**/*.knm"
+      excludes += "META-INF/**/LICENSE*"
+      excludes += "META-INF/**/NOTICE*"
+      excludes += "linuxMain/**"
+      excludes += "iosMain/**"
+      excludes += "macosMain/**"
+      excludes += "mingwMain/**"
+      excludes += "jsMain/**"
+      excludes += "wasmJsMain/**"
+      excludes += "appleMain/**"
+      excludes += "tvosMain/**"
+      excludes += "watchosMain/**"
+      excludes += "unixMain/**"
+      excludes += "posixMain/**"
+      excludes += "androidMain/**"
+      excludes += "jvmMain/**"
+      excludes += "androidNativeMain/**"
+      excludes += "nativeMain/**"
+      excludes += "darwinMain/**"
+      excludes += "iosArm64Main/**"
+      excludes += "iosX64Main/**"
+      excludes += "iosSimulatorArm64Main/**"
+      excludes += "macosArm64Main/**"
+      excludes += "macosX64Main/**"
+      excludes += "linuxX64Main/**"
+      excludes += "linuxArm64Main/**"
+      excludes += "mingwX64Main/**"
+      excludes += "tvosArm64Main/**"
+      excludes += "tvosX64Main/**"
+      excludes += "tvosSimulatorArm64Main/**"
+      excludes += "watchosArm64Main/**"
+      excludes += "watchosX64Main/**"
+      excludes += "watchosSimulatorArm64Main/**"
+      excludes += "wasmWasiMain/**"
+      excludes += "META-INF/kotlin-project-structure-metadata.json"
+      excludes += "META-INF/*.kotlin_module"
+    }
+  }
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true

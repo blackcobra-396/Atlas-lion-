@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -16,10 +17,16 @@ import androidx.annotation.OptIn
 import androidx.compose.animation.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -35,6 +42,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -62,6 +70,7 @@ import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.model.StreamQuality
 import com.example.ui.theme.*
@@ -78,6 +87,16 @@ private const val PREF_AUDIO_LABEL = "preferred_audio_label"
 private const val PREF_SUBTITLE_LANGUAGE = "preferred_subtitle_language"
 private const val PREF_SUBTITLE_LABEL = "preferred_subtitle_label"
 private const val SUBTITLES_OFF = "__off__"
+private const val PREF_RESIZE_MODE = "preferred_resize_mode"
+
+/** Chaîne proposée dans la liste par-dessus la vidéo (lecteur direct). */
+data class AtlasPlayerChannel(
+    val id: String,
+    val number: Int,
+    val name: String,
+    val isCurrent: Boolean,
+    val streamUrl: String? = null
+)
 
 /**
  * Lecteur vidéo ATLAS LION (AndroidX Media3 / ExoPlayer) pour les listes
@@ -92,6 +111,7 @@ private const val SUBTITLES_OFF = "__off__"
  * - Navigation D-pad (Android TV / box TV), contrôles lecture/pause/seek.
  */
 @OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun AtlasVideoPlayer(
     streamUrl: String?,
@@ -103,6 +123,8 @@ fun AtlasVideoPlayer(
     onFullscreenToggle: (() -> Unit)? = null,
     onBackClick: (() -> Unit)? = null,
     onError: ((message: String, isSimultaneousLimitSuspected: Boolean) -> Unit)? = null,
+    channelList: List<AtlasPlayerChannel> = emptyList(),
+    onChannelSelected: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -143,6 +165,99 @@ fun AtlasVideoPlayer(
     val trackButtonFocusRequester = remember { FocusRequester() }
     val trackPrefs = remember(context) {
         context.applicationContext.getSharedPreferences("atlas_player_prefs", Context.MODE_PRIVATE)
+    }
+
+    // --- Contrôles plein écran (capture Reda 23/12/2026, sans multi-écran)
+    var isLocked by remember { mutableStateOf(false) }
+    var showChannelList by remember { mutableStateOf(false) }
+    var channelListForMulti by remember { mutableStateOf(false) }
+    var multiChannel by remember { mutableStateOf<AtlasPlayerChannel?>(null) }
+    var multiSoundOnSecond by remember { mutableStateOf(false) }
+    var showCastInfo by remember { mutableStateOf(false) }
+    var lockHintVisible by remember { mutableStateOf(false) }
+    var brightnessLevel by remember { mutableFloatStateOf(-1f) }
+    var volumeLevel by remember { mutableFloatStateOf(-1f) }
+    var gestureIndicator by remember { mutableStateOf<String?>(null) }
+    var gestureIndicatorValue by remember { mutableFloatStateOf(0f) }
+    var playerResizeMode by remember {
+        mutableIntStateOf(
+            trackPrefs.getInt(PREF_RESIZE_MODE, AspectRatioFrameLayout.RESIZE_MODE_FIT)
+        )
+    }
+    val audioManager = remember(context) {
+        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
+    val channelListState = rememberLazyListState()
+
+    fun showGestureIndicator(kind: String, value: Float) {
+        gestureIndicator = kind
+        gestureIndicatorValue = value.coerceIn(0f, 1f)
+        areControlsVisible = true
+    }
+
+    fun adjustBrightness(deltaFraction: Float) {
+        val act = context.findActivity() ?: return
+        val attrs = act.window.attributes
+        val current = when {
+            brightnessLevel >= 0f -> brightnessLevel
+            attrs.screenBrightness >= 0f -> attrs.screenBrightness
+            else -> 0.5f
+        }
+        val next = (current + deltaFraction).coerceIn(0.01f, 1f)
+        brightnessLevel = next
+        attrs.screenBrightness = next
+        act.window.attributes = attrs
+        showGestureIndicator("brightness", next)
+    }
+
+    fun adjustVolume(deltaFraction: Float) {
+        val manager = audioManager ?: return
+        val max = manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val current = if (volumeLevel >= 0f) volumeLevel
+            else manager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / max
+        val next = (current + deltaFraction).coerceIn(0f, 1f)
+        volumeLevel = next
+        manager.setStreamVolume(
+            AudioManager.STREAM_MUSIC,
+            (next * max).toInt().coerceIn(0, max),
+            0
+        )
+        showGestureIndicator("volume", next)
+    }
+
+    fun cycleResizeMode() {
+        playerResizeMode = when (playerResizeMode) {
+            AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+            AspectRatioFrameLayout.RESIZE_MODE_FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+        }
+        trackPrefs.edit().putInt(PREF_RESIZE_MODE, playerResizeMode).apply()
+        areControlsVisible = true
+    }
+
+    fun resizeModeLabel(): String = when (playerResizeMode) {
+        AspectRatioFrameLayout.RESIZE_MODE_FILL -> "Remplir (étirer)"
+        AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "Zoomer (recadrer)"
+        else -> "Adapter (original)"
+    }
+
+    // Restaure la luminosité système à la sortie du lecteur.
+    DisposableEffect(context) {
+        onDispose {
+            context.findActivity()?.let { act ->
+                val attrs = act.window.attributes
+                attrs.screenBrightness = -1f
+                act.window.attributes = attrs
+            }
+        }
+    }
+
+    // L'indicateur luminosité/volume disparaît après un court délai.
+    LaunchedEffect(gestureIndicator, gestureIndicatorValue) {
+        if (gestureIndicator != null) {
+            delay(900)
+            gestureIndicator = null
+        }
     }
 
     fun closeTrackMenu() {
@@ -245,8 +360,8 @@ fun AtlasVideoPlayer(
     }
 
     // Auto-hide HUD controls after 5 seconds of continuous playback
-    LaunchedEffect(areControlsVisible, playWhenReadyState, playerError, showTrackMenu) {
-        if (areControlsVisible && playWhenReadyState && playerError == null && !showTrackMenu) {
+    LaunchedEffect(areControlsVisible, playWhenReadyState, playerError, showTrackMenu, showChannelList, showCastInfo, isLocked) {
+        if (areControlsVisible && playWhenReadyState && playerError == null && !showTrackMenu && !showChannelList && !showCastInfo && !isLocked) {
             delay(5000)
             areControlsVisible = false
         }
@@ -489,6 +604,14 @@ fun AtlasVideoPlayer(
     BackHandler(enabled = showTrackMenu) {
         closeTrackMenu()
     }
+    BackHandler(enabled = showChannelList) { showChannelList = false }
+    BackHandler(enabled = showCastInfo) { showCastInfo = false }
+    // Verrouillé : Retour (télécommande) déverrouille, seul geste accepté.
+    BackHandler(enabled = isLocked) {
+        isLocked = false
+        lockHintVisible = false
+        areControlsVisible = true
+    }
 
     // Focus initial du menu sur la piste audio active (ou la première).
     LaunchedEffect(showTrackMenu) {
@@ -505,7 +628,9 @@ fun AtlasVideoPlayer(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
             ) {
-                areControlsVisible = !areControlsVisible
+                if (!isLocked && !showChannelList && !showTrackMenu) {
+                    areControlsVisible = !areControlsVisible
+                }
             }
             .testTag("atlas_video_player")
     ) {
@@ -519,6 +644,7 @@ fun AtlasVideoPlayer(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
+                    resizeMode = playerResizeMode
                     setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
                     // Garde la dernière image pendant un reset/reconnexion
                     // plutôt qu'un écran noir.
@@ -530,6 +656,9 @@ fun AtlasVideoPlayer(
                 // réassigner le même lecteur provoque un clignotement.
                 if (playerView.player != exoPlayer) {
                     playerView.player = exoPlayer
+                }
+                if (playerView.resizeMode != playerResizeMode) {
+                    playerView.resizeMode = playerResizeMode
                 }
             },
             modifier = Modifier.fillMaxSize()
@@ -613,9 +742,87 @@ fun AtlasVideoPlayer(
             }
         }
 
+        // Zones de glissement vertical plein écran : luminosité à gauche,
+        // volume à droite (tactile téléphone ; la télécommande garde le D-pad).
+        if (isFullscreen && !isLocked && !showChannelList && !showTrackMenu && playerError == null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .fillMaxWidth(0.28f)
+                    .fillMaxHeight(0.55f)
+                    .pointerInput(Unit) {
+                        detectVerticalDragGestures { change, dragAmount ->
+                            change.consume()
+                            adjustBrightness(-dragAmount / size.height.coerceAtLeast(1))
+                        }
+                    }
+                    .testTag("player_brightness_gesture")
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .fillMaxWidth(0.28f)
+                    .fillMaxHeight(0.55f)
+                    .pointerInput(Unit) {
+                        detectVerticalDragGestures { change, dragAmount ->
+                            change.consume()
+                            adjustVolume(-dragAmount / size.height.coerceAtLeast(1))
+                        }
+                    }
+                    .testTag("player_volume_gesture")
+            )
+        }
+
+        // Indicateur visuel luminosité / volume pendant le glissement.
+        gestureIndicator?.let { kind ->
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color.Black.copy(alpha = 0.78f),
+                border = androidx.compose.foundation.BorderStroke(0.8.dp, AtlasSurfaceBorder),
+                modifier = Modifier
+                    .align(if (kind == "brightness") Alignment.CenterStart else Alignment.CenterEnd)
+                    .padding(horizontal = 28.dp)
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp)
+                ) {
+                    Icon(
+                        imageVector = if (kind == "brightness") Icons.Default.BrightnessHigh
+                            else Icons.Default.VolumeUp,
+                        contentDescription = if (kind == "brightness") "Luminosité" else "Volume",
+                        tint = AtlasGold,
+                        modifier = Modifier.size(24.dp)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .width(6.dp)
+                            .height(110.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(Color.White.copy(alpha = 0.25f)),
+                        contentAlignment = Alignment.BottomCenter
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .fillMaxHeight(gestureIndicatorValue.coerceIn(0.02f, 1f))
+                                .background(AtlasGold)
+                        )
+                    }
+                    Text(
+                        text = "${(gestureIndicatorValue * 100).toInt()} %",
+                        color = AtlasTextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+
         // Animated HUD Controls (Top Bar, Center Play/Pause, Bottom Bar)
         AnimatedVisibility(
-            visible = areControlsVisible && playerError == null,
+            visible = areControlsVisible && playerError == null && !isLocked,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
@@ -704,6 +911,28 @@ fun AtlasVideoPlayer(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         QualityBadge(quality = quality)
+
+                        if (isFullscreen) {
+                            PlayerIconButton(
+                                icon = Icons.Default.Cast,
+                                contentDescription = "Cast",
+                                onClick = {
+                                    areControlsVisible = true
+                                    showCastInfo = true
+                                }
+                            )
+                            PlayerIconButton(
+                                icon = Icons.Default.LockOpen,
+                                contentDescription = "Verrouiller l'écran",
+                                onClick = {
+                                    isLocked = true
+                                    lockHintVisible = false
+                                    showChannelList = false
+                                    showCastInfo = false
+                                    if (showTrackMenu) closeTrackMenu()
+                                }
+                            )
+                        }
 
                         PlayerIconButton(
                             icon = Icons.Default.Subtitles,
@@ -874,6 +1103,46 @@ fun AtlasVideoPlayer(
                             )
                         }
                     }
+
+                    // Liste des chaînes, format d'image et multi-écran,
+                    // sans quitter le lecteur.
+                    if (isFullscreen) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (channelList.isNotEmpty() && onChannelSelected != null) {
+                                PlayerTextButton(
+                                    icon = Icons.Default.List,
+                                    label = "Liste des chaînes",
+                                    onClick = {
+                                        areControlsVisible = true
+                                        channelListForMulti = false
+                                        showChannelList = true
+                                    }
+                                )
+                            }
+                            if (channelList.isNotEmpty()) {
+                                PlayerTextButton(
+                                    icon = Icons.Default.Splitscreen,
+                                    label = if (multiChannel == null) "Multi-écran" else "Changer 2e écran",
+                                    onClick = {
+                                        areControlsVisible = true
+                                        channelListForMulti = true
+                                        showChannelList = true
+                                    }
+                                )
+                            }
+                            PlayerTextButton(
+                                icon = Icons.Default.AspectRatio,
+                                label = "Format d'image : ${resizeModeLabel()}",
+                                onClick = { cycleResizeMode() }
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -990,6 +1259,263 @@ fun AtlasVideoPlayer(
                                 isSelected = option.isSelected,
                                 focusRequester = null,
                                 onClick = { onSubtitleTrackSelected(option) }
+                            )
+                        }
+                    }
+
+                }
+            }
+        }
+
+        // Liste des chaînes par-dessus la vidéo, sans quitter le lecteur.
+        if (showChannelList && channelList.isNotEmpty() && onChannelSelected != null) {
+            val currentIndex = channelList.indexOfFirst { it.isCurrent }.coerceAtLeast(0)
+            LaunchedEffect(showChannelList) {
+                runCatching { channelListState.scrollToItem(currentIndex) }
+            }
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color.Black.copy(alpha = 0.93f),
+                border = androidx.compose.foundation.BorderStroke(1.dp, AtlasSurfaceBorder),
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 14.dp, top = 56.dp, bottom = 56.dp)
+                    .widthIn(min = 260.dp, max = 360.dp)
+                    .fillMaxHeight(0.92f)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { /* consomme les clics hors lignes */ }
+                    .testTag("atlas_channel_list_overlay")
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (channelListForMulti) "2e écran : choisir une chaîne" else "Chaînes (${channelList.size})",
+                            color = AtlasTextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        PlayerIconButton(
+                            icon = Icons.Default.Close,
+                            contentDescription = "Fermer la liste des chaînes",
+                            size = 32.dp,
+                            onClick = { showChannelList = false }
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    LazyColumn(
+                        state = channelListState,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        itemsIndexed(channelList, key = { _, ch -> ch.id }) { _, ch ->
+                            TrackMenuItem(
+                                label = if (ch.number > 0) "${ch.number} - ${ch.name}" else ch.name,
+                                isSelected = ch.isCurrent,
+                                focusRequester = null,
+                                onClick = {
+                                    showChannelList = false
+                                    areControlsVisible = true
+                                    if (channelListForMulti) {
+                                        multiChannel = ch
+                                        multiSoundOnSecond = false
+                                        exoPlayer.volume = 1f
+                                    } else if (!ch.isCurrent) {
+                                        onChannelSelected(ch.id)
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cast : point d'entrée honnête, aucune fausse promesse.
+        if (showCastInfo) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color.Black.copy(alpha = 0.93f),
+                border = androidx.compose.foundation.BorderStroke(1.dp, AtlasSurfaceBorder),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 64.dp, end = 14.dp)
+                    .widthIn(min = 250.dp, max = 330.dp)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { /* consomme les clics */ }
+                    .testTag("atlas_cast_info")
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Cast",
+                            color = AtlasTextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        PlayerIconButton(
+                            icon = Icons.Default.Close,
+                            contentDescription = "Fermer Cast",
+                            size = 32.dp,
+                            onClick = { showCastInfo = false }
+                        )
+                    }
+                    Text(
+                        text = "Le Cast n'est pas encore intégré à Atlas Lion : " +
+                            "il nécessite le module Google Cast, laissé de côté " +
+                            "pour garder l'application légère et gratuite. " +
+                            "Pour regarder sur la télé, installe Atlas Lion " +
+                            "directement sur la télé ou la box, avec ta propre liste.",
+                        color = AtlasTextSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        }
+
+        // Multi-écran : 2e chaîne dans un panneau par-dessus, lecteur
+        // séparé muet par défaut pour garder la fluidité et un seul son.
+        multiChannel?.let { second ->
+            if (!second.streamUrl.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color.Black,
+                    border = androidx.compose.foundation.BorderStroke(1.5.dp, AtlasGold),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 14.dp, bottom = 86.dp)
+                        .fillMaxWidth(0.46f)
+                        .aspectRatio(16f / 9f)
+                        .testTag("atlas_multi_screen")
+                ) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        AtlasSecondScreenPlayer(
+                            streamUrl = second.streamUrl,
+                            soundOn = multiSoundOnSecond,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            PlayerIconButton(
+                                icon = if (multiSoundOnSecond) Icons.Default.VolumeUp
+                                    else Icons.Default.VolumeOff,
+                                contentDescription = if (multiSoundOnSecond)
+                                    "Son sur le 2e écran" else "Son sur l'écran principal",
+                                size = 34.dp,
+                                onClick = {
+                                    multiSoundOnSecond = !multiSoundOnSecond
+                                    exoPlayer.volume = if (multiSoundOnSecond) 0f else 1f
+                                }
+                            )
+                            PlayerIconButton(
+                                icon = Icons.Default.Close,
+                                contentDescription = "Fermer le multi-écran",
+                                size = 34.dp,
+                                onClick = {
+                                    multiChannel = null
+                                    multiSoundOnSecond = false
+                                    exoPlayer.volume = 1f
+                                }
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = Color.Black.copy(alpha = 0.7f),
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(6.dp)
+                        ) {
+                            Text(
+                                text = second.name,
+                                color = AtlasTextPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Écran verrouillé : tout est bloqué sauf le cadenas discret
+        // (appui long pour déverrouiller, Retour télécommande aussi).
+        if (isLocked) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { lockHintVisible = true }
+                    .testTag("atlas_player_locked")
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(16.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.55f))
+                            .border(
+                                0.8.dp,
+                                AtlasSurfaceBorder,
+                                CircleShape
+                            )
+                            .combinedClickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = { lockHintVisible = true },
+                                onLongClick = {
+                                    isLocked = false
+                                    lockHintVisible = false
+                                    areControlsVisible = true
+                                }
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = "Écran verrouillé, appui long pour déverrouiller",
+                            tint = AtlasGold,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    if (lockHintVisible) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color.Black.copy(alpha = 0.8f)
+                        ) {
+                            Text(
+                                text = "Appui long sur le cadenas pour déverrouiller",
+                                color = AtlasTextPrimary,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                             )
                         }
                     }
@@ -1275,6 +1801,10 @@ private fun trackDisplayLabel(format: Format, trackType: Int, position: Int): St
         }
     val rawLabel = format.label?.trim()?.takeIf { it.isNotEmpty() }
     val base = when {
+        trackType == C.TRACK_TYPE_VIDEO && format.height > 0 ->
+            "${format.height}p" + if (format.width > 0) " (${format.width}×${format.height})" else ""
+        trackType == C.TRACK_TYPE_VIDEO && rawLabel != null -> rawLabel
+        trackType == C.TRACK_TYPE_VIDEO -> "Qualité $position"
         languageName != null && rawLabel != null &&
             !rawLabel.contains(languageName, ignoreCase = true) ->
             "$languageName • $rawLabel"
@@ -1390,6 +1920,102 @@ private fun TrackMenuItem(
                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/**
+ * Lecteur du 2e écran (multi-écran) : instance séparée, libérée à la
+ * fermeture. Muet par défaut ; un seul des deux écrans a le son.
+ */
+@OptIn(UnstableApi::class)
+@Composable
+private fun AtlasSecondScreenPlayer(
+    streamUrl: String,
+    soundOn: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val secondPlayer = remember(streamUrl) {
+        ExoPlayer.Builder(context.applicationContext).build().apply {
+            setMediaItem(
+                MediaItem.Builder()
+                    .setUri(Uri.parse(streamUrl))
+                    .apply { mimeTypeForStream(streamUrl)?.let { setMimeType(it) } }
+                    .build()
+            )
+            volume = 0f
+            prepare()
+            playWhenReady = true
+        }
+    }
+    LaunchedEffect(soundOn, secondPlayer) {
+        secondPlayer.volume = if (soundOn) 1f else 0f
+    }
+    DisposableEffect(secondPlayer) {
+        onDispose {
+            secondPlayer.stop()
+            secondPlayer.clearMediaItems()
+            secondPlayer.release()
+        }
+    }
+    AndroidView(
+        factory = { ctx ->
+            PlayerView(ctx).apply {
+                player = secondPlayer
+                useController = false
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+        },
+        update = { view ->
+            if (view.player != secondPlayer) view.player = secondPlayer
+        },
+        modifier = modifier
+    )
+}
+
+@Composable
+private fun PlayerTextButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isFocused by interactionSource.collectIsFocusedAsState()
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = if (isFocused) AtlasGold else Color.Black.copy(alpha = 0.65f),
+        border = androidx.compose.foundation.BorderStroke(
+            if (isFocused) 2.dp else 0.8.dp,
+            if (isFocused) Color.White else AtlasSurfaceBorder
+        ),
+        modifier = Modifier.clickable(
+            interactionSource = interactionSource,
+            indication = null,
+            onClick = onClick
+        )
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (isFocused) AtlasBlack else AtlasTextPrimary,
+                modifier = Modifier.size(19.dp)
+            )
+            Text(
+                text = label,
+                color = if (isFocused) AtlasBlack else AtlasTextPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
             )
         }
     }
